@@ -68,6 +68,8 @@ enum fixed_addresses {
 	FIX_ENTRY_TRAMP_DATA,
 #define TRAMP_VALIAS		(__fix_to_virt(FIX_ENTRY_TRAMP_TEXT1))
 #endif /* CONFIG_UNMAP_KERNEL_AT_EL0 */
+	/* Dedicated writable mapping for the foreign kernel's L1 table (FKI). */
+	FIX_FKI_L1,
 	__end_of_permanent_fixed_addresses,
 
 	/*

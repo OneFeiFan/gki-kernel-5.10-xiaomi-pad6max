@@ -12,6 +12,7 @@
 #include <linux/personality.h>
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
+#include <linux/fki.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/hardirq.h>
@@ -122,6 +123,10 @@ void die(const char *str, struct pt_regs *regs, int err)
 {
 	int ret;
 	unsigned long flags;
+
+	/* FKI: a foreign kernel's own exception (FPAC, undefined instruction, BTI) goes to its handler first */
+	if (fki_kernel_die(regs, err))
+		return;
 
 	raw_spin_lock_irqsave(&die_lock, flags);
 
@@ -406,6 +411,10 @@ void do_undefinstr(struct pt_regs *regs)
 	if (call_undef_hook(regs) == 0)
 		return;
 
+	/* FKI: an undefined instruction in a foreign kernel's code (5.10 ends kernel-mode ones in BUG_ON, not die()) */
+	if (!user_mode(regs) && fki_kernel_die(regs, read_sysreg(esr_el1)))
+		return;
+
 	trace_android_rvh_do_undefinstr(regs, user_mode(regs));
 	BUG_ON(!user_mode(regs));
 	force_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);
@@ -425,6 +434,10 @@ void do_ptrauth_fault(struct pt_regs *regs, unsigned int esr)
 	 * Unexpected FPAC exception or pointer authentication failure in
 	 * the kernel: kill the task before it does any more harm.
 	 */
+	/* FKI: a pointer authentication failure in a foreign kernel's code goes to its handler first */
+	if (!user_mode(regs) && fki_kernel_die(regs, esr))
+		return;
+
 	trace_android_rvh_do_ptrauth_fault(regs, esr, user_mode(regs));
 	BUG_ON(!user_mode(regs));
 	force_signal_inject(SIGILL, ILL_ILLOPN, regs->pc, esr);

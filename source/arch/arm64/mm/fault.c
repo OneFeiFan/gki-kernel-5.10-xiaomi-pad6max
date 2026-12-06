@@ -10,6 +10,7 @@
 #include <linux/acpi.h>
 #include <linux/bitfield.h>
 #include <linux/extable.h>
+#include <linux/fki.h>
 #include <linux/kfence.h>
 #include <linux/signal.h>
 #include <linux/mm.h>
@@ -370,6 +371,10 @@ static void __do_kernel_fault(unsigned long addr, unsigned int esr,
 			      struct pt_regs *regs)
 {
 	const char *msg;
+
+	/* a foreign kernel hosted through FKI (drivers/fki) handles faults in its own code and window */
+	if (fki_kernel_fault(addr, esr, regs))
+		return;
 
 	/*
 	 * Are we prepared to handle this kernel fault?

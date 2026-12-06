@@ -6,6 +6,7 @@
  */
 
 #include <linux/context_tracking.h>
+#include <linux/fki.h>
 #include <linux/ptrace.h>
 #include <linux/thread_info.h>
 
@@ -148,6 +149,12 @@ static void noinstr el1_inv(struct pt_regs *regs, unsigned long esr)
 {
 	enter_from_kernel_mode(regs);
 	local_daif_inherit(regs);
+	/* FKI: a foreign kernel's BTI fault or other exception 5.10 has no handler for, before bad_mode() panics */
+	if (fki_kernel_die(regs, esr)) {
+		local_daif_mask();
+		exit_to_kernel_mode(regs);
+		return;
+	}
 	bad_mode(regs, 0, esr);
 	local_daif_mask();
 	exit_to_kernel_mode(regs);

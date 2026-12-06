@@ -21,6 +21,10 @@
 #include <asm/sections.h>
 #include <asm/setup.h>
 
+#ifdef CONFIG_FKI
+#include <linux/fki.h>
+#endif
+
 enum kaslr_status {
 	KASLR_ENABLED,
 	KASLR_DISABLED_CMDLINE,
@@ -124,6 +128,37 @@ u64 __init kaslr_early_init(void)
 	 */
 	mask = ((1UL << (VA_BITS_MIN - 2)) - 1) & ~(SZ_2M - 1);
 	offset = BIT(VA_BITS_MIN - 3) + (seed & mask);
+
+#ifdef CONFIG_FKI
+#if CONFIG_PGTABLE_LEVELS == 3
+	/*
+	 * With 39-bit VAs the kernel image is randomized in the middle half
+	 * of the VMALLOC area, which overlaps the FKI foreign window
+	 * [FKI_WINDOW_LO, FKI_WINDOW_HI). fki_window_reserve_early() marks
+	 * that window busy in vmlist before vmalloc_init(); if the image
+	 * landed inside it, the window's L1 entries would already be in use
+	 * and the reservation would be unsafe. Keep the whole image below
+	 * the window instead.
+	 */
+	{
+		u64 fki_lo = (u64)FKI_WINDOW_LO - KIMAGE_VADDR;
+
+		/*
+		 * The arm64 module region is a MODULES_VSIZE (128 MiB)
+		 * window that moves with the image and, depending on the
+		 * module_alloc_base randomization, can reach up to
+		 * KIMAGE_VADDR + offset + MODULES_VSIZE.  Keep the whole
+		 * window below the FKI foreign window: if it ran into the
+		 * FKI reservation, the vmalloc space used for modules
+		 * would shrink and late modules (msm_drm, touch, camera,
+		 * ...) would fail to load.
+		 */
+		if (offset + (u64)MODULES_VSIZE > fki_lo)
+			offset = (fki_lo - (u64)MODULES_VSIZE) &
+				 ~((u64)SZ_2M - 1);
+	}
+#endif
+#endif
 
 	/* use the top 16 bits to randomize the linear region */
 	memstart_offset_seed = seed >> 48;

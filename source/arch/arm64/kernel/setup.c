@@ -51,6 +51,10 @@
 #include <asm/xen/hypervisor.h>
 #include <asm/mmu_context.h>
 
+#ifdef CONFIG_FKI
+extern void __init fki_window_reserve_early(void);
+#endif
+
 static int num_standard_resources;
 static struct resource *standard_resources;
 
@@ -371,6 +375,15 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	init_bootcpu_ops();
 	smp_init_cpus();
 	smp_build_mpidr_hash();
+
+#ifdef CONFIG_FKI
+	/*
+	 * Reserve the foreign kernel window in vmlist before vmalloc_init()
+	 * builds the vmap free-space tree. core_initcall is too late: early
+	 * vmap users can fragment the range.
+	 */
+	fki_window_reserve_early();
+#endif
 
 	/* Init percpu seeds for random tags after cpus are set up. */
 	kasan_init_sw_tags();

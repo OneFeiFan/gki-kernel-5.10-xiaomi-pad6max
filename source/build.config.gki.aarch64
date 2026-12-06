@@ -14,6 +14,7 @@ android/abi_gki_aarch64_type_visibility
 android/abi_gki_aarch64_arg
 android/abi_gki_aarch64_core
 android/abi_gki_aarch64_db845c
+android/abi_gki_aarch64_fki
 android/abi_gki_aarch64_exynos
 android/abi_gki_aarch64_exynosauto
 android/abi_gki_aarch64_fips140

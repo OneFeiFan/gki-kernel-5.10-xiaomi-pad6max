@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config FKI
+	bool "Foreign kernel interface (experimental)"
+	depends on ARM64 && MODULES && ARM64_4K_PAGES && CMA
+	help
+	  A small, versioned, semantic interface for loadable foreign-kernel
+	  personalities, such as xnulinux's xnu.ko (Apple's XNU hosted as a
+	  module). It exports only the services declared in <linux/fki.h>:
+	  contiguous memory, the top foreign window, CPU threads, timers,
+	  IPIs, kernel-fault forwarding, files, a network device and host
+	  calls.
+
+	  With 39-bit kernel VAs it reserves 112 GiB of the vmalloc range
+	  at boot for the foreign window. Nothing else runs until a foreign
+	  module calls in.
+
+	  If unsure, say N.
