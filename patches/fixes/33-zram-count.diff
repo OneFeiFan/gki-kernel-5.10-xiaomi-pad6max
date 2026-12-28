@@ -1,0 +1,39 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -1278,12 +1278,12 @@
+ 	if (pl) {
+ 		for (i = 0; i < pl->time_nr; i++) {
+ 			if (time <= pl->time_list[i]) {
+-				pl->lifes[i]++;
++				atomic_long_inc(&pl->lifes[i]);
+ 				rcu_read_unlock();
+ 				return;
+ 			}
+ 		}
+-		pl->lifes[i]++;
++		atomic_long_inc(&pl->lifes[i]);
+ 	}
+ 	rcu_read_unlock();
+ 
+@@ -1819,7 +1819,7 @@
+ 
+ 	for (i = 0; i < pl->time_nr + 1; i++)
+ 		off += scnprintf(buf + off, PAGE_SIZE - off,
+-				"%lu\t", pl->lifes[i]);
++				"%lu\t", (unsigned long)atomic_long_read(&pl->lifes[i]));
+ 	buf[off - 1] = '\n';
+ 
+ out:
+diff --git a/drivers/block/zram/zram_drv.h b/drivers/block/zram/zram_drv.h
+--- a/drivers/block/zram/zram_drv.h
++++ b/drivers/block/zram/zram_drv.h
+@@ -136,7 +136,7 @@
+ struct zram_pages_life {
+ 	unsigned int time_nr;
+ 	int *time_list;
+-	unsigned long *lifes;
++	atomic_long_t *lifes;
+ 	struct rcu_head rcu;
+ };
+ #endif

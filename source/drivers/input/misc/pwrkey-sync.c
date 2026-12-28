@@ -23,110 +23,126 @@
 #include <linux/suspend.h>
 #include <linux/sysrq.h>
 #include <linux/input.h>
+#include <linux/fs.h>
 
-// Temporarily enable all sysrq
-static void call_sysrq(int key)
-{
-	int mask;
-
-	pr_info("%s: %c\n", __func__, key);
-	mask = sysrq_mask();
-	sysrq_toggle_support(1);
-	handle_sysrq(key);
-	sysrq_toggle_support(mask);
-}
+struct pwrkey_sync_handle {
+	struct input_handle input;
+	struct delayed_work sync;
+#ifdef CONFIG_INPUT_PWRKEY_SYNC_PANIC
+	struct delayed_work panic_work;
+#endif
+};
 
 static void pwrkey_sync_work(struct work_struct *unused)
 {
 	pr_info("%s triggered\n", __func__);
 
-	/* Perform an emergency sync and a full sync */
-	call_sysrq('s');
+	/* Never change the global SysRq mask for a single input event. */
+#ifdef MODULE
+	handle_sysrq('s');
+#else
+	emergency_sync();
+#endif
 	msleep(100);
 	ksys_sync_helper();
 }
 
+#ifdef CONFIG_INPUT_PWRKEY_SYNC_PANIC
 static void pwrkey_sync_panic_work(struct work_struct *unused)
 {
 	pr_info("%s triggered\n", __func__);
-
-	pwrkey_sync_work(NULL);	// Perform a sync
-	call_sysrq('u');	// Will attempt to remount all mounted filesystems read-only
-	pwrkey_sync_work(NULL);	// Perform a sync again
-
-	// Print useful info
-	call_sysrq('d');	// Shows all locks that are held
-	call_sysrq('l');	// Shows a stack backtrace for all active CPUs
-	call_sysrq('w');	// Will dump a list of current tasks and their information to your console
-
-	// Panic!
-	panic("Power key is held down for " __stringify(CONFIG_INPUT_PWRKEY_SYNC_PANIC_DELAY) "ms");
+	pwrkey_sync_work(NULL);
+	handle_sysrq('u');
+	pwrkey_sync_work(NULL);
+	handle_sysrq('d');
+	handle_sysrq('l');
+	handle_sysrq('w');
+	panic("Power key is held down for "
+	      __stringify(CONFIG_INPUT_PWRKEY_SYNC_PANIC_DELAY) "ms");
 }
-
-static DECLARE_DELAYED_WORK(pwrkey_sync_worker, pwrkey_sync_work);
-static DECLARE_DELAYED_WORK(pwrkey_sync_panic_worker, pwrkey_sync_panic_work);
+#endif
 
 static void pwrkey_sync_input_event(struct input_handle *handle,
 				    unsigned int type, unsigned int code, int value)
 {
-	if (type != EV_KEY)
+	struct pwrkey_sync_handle *key =
+		container_of(handle, struct pwrkey_sync_handle, input);
+
+	if (type != EV_KEY || code != KEY_POWER)
 		return;
 
 	switch (value) {
 	case 0:
 		/* UP */
-		cancel_delayed_work(&pwrkey_sync_worker);
+		cancel_delayed_work(&key->sync);
 #ifdef CONFIG_INPUT_PWRKEY_SYNC_PANIC
-		cancel_delayed_work(&pwrkey_sync_panic_worker);
+		cancel_delayed_work(&key->panic_work);
 #endif
 		break;
 	case 1:
 		/* DOWN */
-		queue_delayed_work(system_highpri_wq, &pwrkey_sync_worker,
+		queue_delayed_work(system_highpri_wq, &key->sync,
 				   msecs_to_jiffies(CONFIG_INPUT_PWRKEY_SYNC_DELAY));
 #ifdef CONFIG_INPUT_PWRKEY_SYNC_PANIC
-		queue_delayed_work(system_highpri_wq, &pwrkey_sync_panic_worker,
+		queue_delayed_work(system_highpri_wq, &key->panic_work,
 				   msecs_to_jiffies(CONFIG_INPUT_PWRKEY_SYNC_PANIC_DELAY));
 #endif
 		break;
 	}
 }
 
+static void pwrkey_sync_unregister(struct pwrkey_sync_handle *key)
+{
+	input_unregister_handle(&key->input);
+	cancel_delayed_work_sync(&key->sync);
+#ifdef CONFIG_INPUT_PWRKEY_SYNC_PANIC
+	cancel_delayed_work_sync(&key->panic_work);
+#endif
+	kfree(key);
+}
+
 static int pwrkey_sync_input_connect(struct input_handler *handler,
 				     struct input_dev *dev, const struct input_device_id *id)
 {
+	struct pwrkey_sync_handle *key;
 	struct input_handle *handle;
 	int error;
 
-	handle = kzalloc(sizeof(struct input_handle), GFP_KERNEL);
-	if (!handle)
+	key = kzalloc(sizeof(*key), GFP_KERNEL);
+	if (!key)
 		return -ENOMEM;
 
+	INIT_DELAYED_WORK(&key->sync, pwrkey_sync_work);
+#ifdef CONFIG_INPUT_PWRKEY_SYNC_PANIC
+	INIT_DELAYED_WORK(&key->panic_work, pwrkey_sync_panic_work);
+#endif
+	handle = &key->input;
 	handle->dev = dev;
 	handle->handler = handler;
 	handle->name = "pwrkey_sync";
 
 	error = input_register_handle(handle);
-	if (error)
-		goto err2;
+	if (error) {
+		kfree(key);
+		return error;
+	}
 
 	error = input_open_device(handle);
-	if (error)
-		goto err1;
+	if (error) {
+		pwrkey_sync_unregister(key);
+		return error;
+	}
 	pr_info("%s found and connected!\n", dev->name);
 	return 0;
- err1:
-	input_unregister_handle(handle);
- err2:
-	kfree(handle);
-	return error;
 }
 
 static void pwrkey_sync_input_disconnect(struct input_handle *handle)
 {
+	struct pwrkey_sync_handle *key =
+		container_of(handle, struct pwrkey_sync_handle, input);
+
 	input_close_device(handle);
-	input_unregister_handle(handle);
-	kfree(handle);
+	pwrkey_sync_unregister(key);
 }
 
 static const struct input_device_id pwrkey_sync_ids[] = {

@@ -1,0 +1,153 @@
+diff --git a/kernel/kallsyms.c b/kernel/kallsyms.c
+--- a/kernel/kallsyms.c
++++ b/kernel/kallsyms.c
+@@ -182,85 +182,77 @@
+ static inline char *cleanup_symbol_name(char *s) { return NULL; }
+ #endif
+ 
+-static int compare_symbol_name(const char *name, char *namebuf)
+-{
+-	int ret;
+-
+-	ret = strcmp(name, namebuf);
+-	if (!ret)
+-		return ret;
+-
+-	if (cleanup_symbol_name(namebuf) && !strcmp(name, namebuf))
+-		return 0;
+-
+-	return ret;
+-}
+-
+-static int kallsyms_lookup_names(const char *name,
+-				 unsigned int *start,
+-				 unsigned int *end)
+-{
+-	int ret;
+-	int low, mid, high;
+-	unsigned int seq, off;
+-	char namebuf[KSYM_NAME_LEN];
+-
+-	low = 0;
+-	high = kallsyms_num_syms - 1;
+-
+-	while (low <= high) {
+-		mid = low + (high - low) / 2;
+-		seq = kallsyms_seqs_of_names[mid];
+-		off = get_symbol_offset(seq);
+-		kallsyms_expand_symbol(off, namebuf, ARRAY_SIZE(namebuf));
+-		ret = compare_symbol_name(name, namebuf);
+-		if (ret > 0)
++static void kallsyms_name_at(unsigned int pos, char *buf)
++{
++	unsigned int off = get_symbol_offset(kallsyms_seqs_of_names[pos]);
++
++	kallsyms_expand_symbol(off, buf, KSYM_NAME_LEN);
++}
++
++/* The generator sorts raw names. Never fold a suffix inside this search. */
++static unsigned int kallsyms_name_lower_bound(const char *key)
++{
++	unsigned int low = 0, high = kallsyms_num_syms;
++	char buf[KSYM_NAME_LEN];
++
++	while (low < high) {
++		unsigned int mid = low + (high - low) / 2;
++
++		kallsyms_name_at(mid, buf);
++		if (strcmp(buf, key) < 0)
+ 			low = mid + 1;
+-		else if (ret < 0)
+-			high = mid - 1;
+ 		else
++			high = mid;
++	}
++	return low;
++}
++
++#if defined(CONFIG_CFI_CLANG) && defined(CONFIG_LTO_CLANG_THIN)
++/*
++ * The original address-order lookup returned the first match among the
++ * literal spelling and all variants with a final '$' suffix. A lexical
++ * first match need not be the first entry in the address table.
++ */
++static unsigned int kallsyms_find_alias(const char *name, unsigned int best)
++{
++	char prefix[KSYM_NAME_LEN], buf[KSYM_NAME_LEN];
++	size_t len = strnlen(name, KSYM_NAME_LEN);
++	unsigned int pos;
++
++	if (len >= KSYM_NAME_LEN - 1)
++		return best;
++	memcpy(prefix, name, len);
++	prefix[len++] = '$';
++	prefix[len] = '\0';
++	for (pos = kallsyms_name_lower_bound(prefix);
++	     pos < kallsyms_num_syms; pos++) {
++		kallsyms_name_at(pos, buf);
++		if (strncmp(buf, prefix, len))
+ 			break;
+-	}
+-
+-	if (low > high)
+-		return -ESRCH;
+-
+-	low = mid;
+-	while (low) {
+-		seq = kallsyms_seqs_of_names[low - 1];
+-		off = get_symbol_offset(seq);
+-		kallsyms_expand_symbol(off, namebuf, ARRAY_SIZE(namebuf));
+-		if (compare_symbol_name(name, namebuf))
+-			break;
+-		low--;
+-	}
+-	*start = low;
+-
+-	if (end) {
+-		high = mid;
+-		while (high < kallsyms_num_syms - 1) {
+-			seq = kallsyms_seqs_of_names[high + 1];
+-			off = get_symbol_offset(seq);
+-			kallsyms_expand_symbol(off, namebuf, ARRAY_SIZE(namebuf));
+-			if (compare_symbol_name(name, namebuf))
+-				break;
+-			high++;
+-		}
+-		*end = high;
+-	}
+-
+-	return 0;
+-}
++		if (cleanup_symbol_name(buf) && !strcmp(buf, name))
++			best = min(best, kallsyms_seqs_of_names[pos]);
++	}
++	return best;
++}
++#endif
+ 
+ /* Lookup the address for this symbol. Returns 0 if not found. */
+ unsigned long kallsyms_lookup_name(const char *name)
+ {
+-	int ret;
+-	unsigned int i;
+-
+-	ret = kallsyms_lookup_names(name, &i, NULL);
+-	if (!ret)
+-		return kallsyms_sym_address(kallsyms_seqs_of_names[i]);
++	unsigned int pos = kallsyms_name_lower_bound(name);
++	unsigned int best = kallsyms_num_syms;
++	char buf[KSYM_NAME_LEN];
++
++	if (pos < kallsyms_num_syms) {
++		kallsyms_name_at(pos, buf);
++		if (!strcmp(name, buf))
++			best = kallsyms_seqs_of_names[pos];
++	}
++#if defined(CONFIG_CFI_CLANG) && defined(CONFIG_LTO_CLANG_THIN)
++	best = kallsyms_find_alias(name, best);
++#endif
++	if (best < kallsyms_num_syms)
++		return kallsyms_sym_address(best);
+ 
+ 	return module_kallsyms_lookup_name(name);
+ }

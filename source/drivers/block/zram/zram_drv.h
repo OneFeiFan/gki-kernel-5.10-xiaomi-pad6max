@@ -16,6 +16,7 @@
 #define _ZRAM_DRV_H_
 
 #include <linux/rwsem.h>
+#include <linux/mutex.h>
 #include <linux/zsmalloc.h>
 #include <linux/crypto.h>
 
@@ -76,7 +77,10 @@ enum zram_pageflags {
 struct writeback_batch_pages
 {
 	struct page *page;
-	int index;
+	u32 index;
+#ifdef CONFIG_MI_MEMORY_FREEZE
+	bool mfz;
+#endif
 };
 #endif
 
@@ -132,7 +136,7 @@ struct zram_stats {
 struct zram_pages_life {
 	unsigned int time_nr;
 	int *time_list;
-	unsigned long *lifes;
+	atomic_long_t *lifes;
 	struct rcu_head rcu;
 };
 #endif
@@ -173,7 +177,11 @@ struct zram {
 	unsigned int old_block_size;
 	unsigned long *bitmap;
 	unsigned long nr_pages;
-	/* for batch writeback */
+	/* One writer owns the staging pages and budget. Take before init_lock. */
+	struct mutex writeback_lock;
+	/* Only outstanding reads occupy entries. Indexed by backing block. */
+	spinlock_t wb_read_lock;
+	struct zram_wb_read *wb_reads[64];
 	struct page *writeback_pages;
 #endif
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
@@ -185,5 +193,6 @@ struct zram {
 	ktime_t last_time;
 	atomic64_t avg_size;
 #endif
+	unsigned int low_compress_ratio;
 };
 #endif

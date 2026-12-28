@@ -98,7 +98,6 @@ static void s2idle_enter(void)
 	raw_spin_unlock_irq(&s2idle_lock);
 
 	get_online_cpus();
-	cpuidle_resume();
 
 	/* Push all the CPUs into the idle loop. */
 	wake_up_all_idle_cpus();
@@ -106,7 +105,12 @@ static void s2idle_enter(void)
 	swait_event_exclusive(s2idle_wait_head,
 		    s2idle_state == S2IDLE_STATE_WAKE);
 
-	cpuidle_pause();
+	/*
+	 * Wake all online idle CPUs and wait for observers as before.
+	 * The noirq resume path no longer reinstalls the idle handler.
+	 */
+	cpuidle_pause_and_lock();
+	cpuidle_resume_and_unlock();
 	put_online_cpus();
 
 	raw_spin_lock_irq(&s2idle_lock);

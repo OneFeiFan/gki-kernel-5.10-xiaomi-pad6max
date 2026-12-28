@@ -1,56 +1,75 @@
-# 补丁
+# yudi 内核补丁
 
-基线是 ACK `android12-5.10-lts` 的 `8059ae219630`（2026-10-24，Linux 5.10.272）。
+固定基线为 ACK `android12-5.10-lts` 的 `8059ae219630120955ce6281668ffa709fd87521`，Linux 5.10.272。下面的树 ID 覆盖全部源码内容、路径、符号链接和 Git 文件模式。
 
-| 系列 | 补丁数 | 应用后的源码树 |
+| 目标 | 清单 | 完整导入后的源码树 |
 | --- | --- | --- |
-| `series` | 46 | `f2545102b9ea16eb087e81a0b0f50770173d0063` |
-| `series.xiaomi` | 48 | `2eaa32fda05643fb9672a89502f46d6b48567141`，即仓库里的 `source/` |
+| `generic` | [series](series) 的 59 个通用补丁 | `f2545102b9ea16eb087e81a0b0f50770173d0063` |
+| `android` | [series.xiaomi](series.xiaomi) 在 59 个通用项后追加 0047、0048，共 61 个 | `2eaa32fda05643fb9672a89502f46d6b48567141`，即 r17 发布树 |
+| `fki` | 上述 61 个补丁，再叠加同仓 FKI pre.2 的宿主补丁 | `184047967221470b04117d2280283edbbb1ad917` |
 
-`series` 是通用补丁，`series.xiaomi` 在其后加上只适用于小米设备的两个补丁。yudi 用的是 `series.xiaomi`。
+上表用于复现旧版本。当前 `source/` 还包含[修复清单](fixes/README.md)中的 01 至 07。新版本请用 `python3 -B tools/patch_series.py android --fixes` 或 `python3 -B tools/patch_series.py fki --fixes`。FKI 在 pre.2 的基础上应用 01 至 08。两种模式均先校验上表相应的完整树，再核对修复后的树。
 
-## 应用
+## 验证和导入
 
-```sh
-cd common
-git checkout 8059ae219630
-PATCHES=/path/to/gki-yudi/patches
-while read p; do git am "$PATCHES/$p"; done < "$PATCHES/series.xiaomi"
-```
+从 `pad6max` 仓库根目录运行 [patch_series.py](../tools/patch_series.py)。该工具在临时 Git 索引中读取工作区的补丁，检查编号、依赖、邮件内容和每个完整系列的树 ID。第一处失败立即退出。不会切换分支、写入当前索引或创建提交。只想验证时省略 `--export`。
 
-只想看改动、不建提交时，把 `git am` 换成 `git apply`。
+~~~bash
+work=$(mktemp -d)
+python3 -B tools/patch_series.py generic
+python3 -B tools/patch_series.py android --export "$work/android-src"
+python3 -B tools/patch_series.py fki --export "$work/fki-src"
+~~~
 
-## 组织方式
+有独立的 ACK Git 仓库时，给命令追加 `--ack-repo /path/to/common`。工具直接读取锁定提交，无需切换 ACK 工作区。未指定时，工具从本仓库 r17 发布提交的 `source/` 和该提交自带的历史补丁还原 ACK，先核对基线树 `8a63873942a7292cc9b72a7afa8c3dfcbd50be1c`，再正向应用当前补丁。两条路径都不需要旧镜像。FKI 追加补丁只从固定提交 `82bdfaa28` 读取一次。浅克隆请先取回 r17 与 pre.2 所需的 Git 对象。
 
-一个功能一个补丁。属于同一功能的多个上游提交合并在同一个补丁里，补丁说明列出它包含的原始提交，并在末尾附上这些提交的原始说明。f2fs 的上游修正例外，每个修正单独一个补丁，以后基线自带了某个修正时可以直接删掉。
+`--export` 只接受尚不存在的仓库外目录，输出完整内核源码。要直接从补丁编译和检查产物，使用[构建说明](../docs/building.md)里的 `--from-patches`。
 
-补丁编号就是应用顺序，也和目录顺序一致：`00-platform` 到 `16-rcu`，最后是 `xiaomi/`。
+### 选取部分功能
 
-每个补丁自带它需要的 `gki_defconfig` 选项，写在原厂对应选项的后面，用 `# yudi:` 注释标出。因为选项不再按 savedefconfig 的顺序排列，0001 关闭了 `check_defconfig`。
+`--only` 后填写实际编号。工具按清单排序，缺项时会报出依赖，便于调用者明确选择功能范围。FKI 只接受完整组合。
 
-补丁说明头的字段（`Origin`、`Upstream-Status`、`KABI`、`Depends-On`、`Notes`、`Tested-On`）写明出处、与来源的差异、KABI 预留字段的占用、依赖和验证范围。格式见 [docs/writing-guide.md](../docs/writing-guide.md)。
+~~~bash
+python3 -B tools/patch_series.py generic --only 0025 --export "$work/zstd"
+python3 -B tools/patch_series.py generic --only 0001b 0004 0005 --export "$work/network"
+python3 -B tools/patch_series.py android --only 0001b 0014 0015 0016 0017 0047 0048 --export "$work/extm"
+~~~
 
-## 依赖
+部分组合只验证导入条件，没有对应的整树发布摘要。构建后使用同样的 `--only` 列表运行 [check_patch_build.py](../tools/check_patch_build.py)。导入成功本身不能证明配置、厂商模块或实机兼容性。
 
-除下表外，任何一个补丁都可以单独去掉，其余补丁照样能打上。这是逐个去掉 48 个补丁实测得出的。
+## 依赖与边界
 
-| 补丁 | 依赖 | 原因 |
+机器可读规则见 [series.json](series.json)。工具只读取当前补丁的 `Depends-On`，忽略历史说明中引用的旧依赖。下面的前置关系按传递依赖执行。
+
+| 选择 | 需要 | 原因 |
 | --- | --- | --- |
-| 0009 futex_waitv | 0008 epoll_pwait2 | 共用系统调用表 |
-| 0025 zstd | 0015 LZ4K/LZ4KD | 修改了同一处 `lib/Kconfig` |
-| 0042 f2fs 零长度区段 | 0041 f2fs 区段映射 | 基于 0041 的改动 |
-| 0048 内存冻结 | 0047 ExtM | 同一个驱动 |
-| 0047 ExtM | 0016、0017 | 需要内建 zram 和 `ZRAM_WRITEBACK`，补丁本身可以单独打上 |
+| 改动 `gki_defconfig` 的功能补丁，0001a 除外 | 0001b | 功能选项和注释位于原厂锚点后，不能通过原始 `savedefconfig` 逐行比较。0001a 独立控制 ThinLTO |
+| 0005 | 0004 | `NET_CLS_CGROUP` 会选中 `CGROUP_NET_CLASSID`。单独启用会改变 `css_set` 和 `cgroup` 布局。0004 把四个新增控制器放在扩展区，必须保留四个开关 |
+| 0009 | 0008 | 两者共享系统调用表的上下文 |
+| 0016 | 0014、0015 | 完整的内建 zram 和压缩算法组合 |
+| 0017 | 0016 | 启用内建 zram 写回 |
+| 0042 | 0041 | 依赖前一项的 f2fs 映射修改 |
+| 0047 | 0016、0017 | ExtM 使用内建 zram 和写回 |
+| 0048 | 0047 | 同一驱动的内存冻结策略，还要求 `MEMCG` |
 
-另外，0005 的 `NET_CLS_CGROUP` 依赖 0004 的 `CGROUP_NET_CLASSID`；去掉 0004 时，Kconfig 会自动去掉它。
+0025 已移除 `lib/Kconfig` 对 0015 的上下文依赖。0046 保留 RCU 的成组改动，实际运行还要配置 `rcu_nocbs` 和对应开关。0005 中 `IP_VS_PE_SIP=y` 是 r17 沿用的配置请求，因 `NF_CONNTRACK_SIP` 关闭而未生效。校验要求这两项在最终配置中都关闭。若要改变 SIP 行为，请在下一版更新源码、依赖和目标摘要。
+
+## 编号与维护
+
+r17 发布时按功能从 103 个补丁归并为 48 个。当前仅将四个混合编号细分，保留其他编号，见[编号对照](RENUMBER-r17.md)。对应同一个驱动或必须共同维护 ABI 的改动仍放在一起。f2fs 修正保留独立编号，方便后续 ACK 基线吸收。
+
+新增或删除补丁时，同步修改系列、依赖表、下方列表、测试和 `source/`。检查源树差异，再为新基线或新版本明确更新锁定值。旧发布的时间清单和镜像摘要只适用于原版本。详细步骤见[验证说明](../docs/verification.md)。
 
 ## 列表
 
 | 序号 | 补丁 | 内容 | r16 编号 |
 | --- | --- | --- | --- |
-| 0001 | `00-platform/0001-build-thinlto-defconfig-check.patch` | ThinLTO；关闭 `check_defconfig` | 0001 |
+| 0001a | `00-platform/0001a-thinlto.patch` | ThinLTO 构建配置 | 0001 |
+| 0001b | `00-platform/0001b-defconfig-policy.patch` | 按功能保留 defconfig 的插入位置，改用解析后配置检查 | 0001 |
 | 0002 | `00-platform/0002-platform-task-user-abi.patch` | task_struct/user_struct 的 KABI 占位；PID_NS、SYSVIPC、POSIX_MQUEUE、IPC_NS、USER_NS、DEVTMPFS | 0002 |
-| 0003 | `00-platform/0003-gki-defconfig-config-only-extras.patch` | 只改配置：KSM、tmpfs xattr/ACL、Btrfs | 0003 |
+| 0003a | `00-platform/0003a-ksm.patch` | KSM | 0003 |
+| 0003b | `00-platform/0003b-btrfs.patch` | Btrfs 与 POSIX ACL | 0003 |
+| 0003c | `00-platform/0003c-tmpfs-acl.patch` | tmpfs 扩展属性与 POSIX ACL | 0003 |
 | 0004 | `01-container/0004-cgroup-devices-pids-net-cls-perf.patch` | cgroup MAIN/EXT 拆分；devices、pids、perf、net_cls | 0004 |
 | 0005 | `01-container/0005-container-networking.patch` | 容器网络，含 netns_ipv4 的 l3mdev 布局和断言；nftables、bridge netfilter、IPv6 NAT、IPVS/SCTP、隧道、虚拟网卡、tc | 0005 |
 | 0006 | `01-container/0006-block-throttling-abireserve.patch` | blk-throttle 状态放进 KABI 预留位，本地实现；BLK_DEV_THROTTLING | 0006 |
@@ -60,7 +79,10 @@ while read p; do git am "$PATCHES/$p"; done < "$PATCHES/series.xiaomi"
 | 0010 | `02-wine/0010-ntsync.patch` | NTSync 驱动；NTSYNC | 0010 |
 | 0011 | `03-memory/0011-le9uo.patch` | le9uo 工作集保护；硬水位把扫描目标全部归零时的 OOM 兜底（不能换出时只填充文件页链表） | 0011、0033 |
 | 0012 | `03-memory/0012-kcompressd.patch` | Kcompressd：kswapd 把匿名 zram 页交给 per-node 线程异步压缩；状态放独立数组，`pglist_data` 不动 | 0012 |
-| 0013 | `04-security/0013-container-security-fixes.patch` | 四个上游修复回移（CVE-2026-98984 / 68448 / 98972 / 93288）；nfnetlink_log 修复含 5.10 各日志器的 pre_exit 部分 | 0013 |
+| 0013a | `04-security/0013a-dcache.patch` | dcache 修正 75f4197f1e11 | 0013 |
+| 0013b | `04-security/0013b-overlayfs.patch` | overlayfs 修正 a1e0eb8f55cf | 0013 |
+| 0013c | `04-security/0013c-cpuset.patch` | cpuset 修正 e06b678e3b4e | 0013 |
+| 0013d | `04-security/0013d-netfilter-log.patch` | netfilter 日志器退出顺序修正 33d1469b0124 | 0013 |
 | 0014 | `05-storage/0014-lz4-armv8.patch` | lib/lz4 更新到带 ARM64 NEON 的版本；crypto、f2fs、incfs 调用点适配 | 0014 |
 | 0015 | `05-storage/0015-lz4k-lz4kd-codecs.patch` | LZ4K、LZ4K-oplus、LZ4KD 编解码器与 crypto 封装；连同 LZ4HC、842 作为内建压缩算法 | 0015 |
 | 0016 | `05-storage/0016-zram-builtin-lz4k-lz4kd.patch` | 内建 zram、zsmalloc、LZO；zram 接线（算法列表、`ZRAM_DEF_COMP`）；内建模块屏蔽名单（`module_blacklist=` 返回 `-EPERM`，内建影子跳过返回 0） | 0016 |
@@ -78,7 +100,14 @@ while read p; do git am "$PATCHES/$p"; done < "$PATCHES/series.xiaomi"
 | 0028 | `10-sched/0028-sched-micro-opts.patch` | 调度小优化：去掉 idle 循环多余的 barrier；优化 `__calc_delta()`；关闭 NUMA 时编译掉 NUMA 代码 | 0055、0066、0067 |
 | 0029 | `11-cpuidle/0029-teo-backport.patch` | TEO 空闲调度器回移（2021–2024 的 16 个上游提交）；默认 governor 仍是厂商 `qcom-cpu-lpm`，由 yudi-tweaks 切换 | 0034、0035、0036、0037、0038、0039、0040、0041、0042、0043、0044、0045、0046、0047、0048、0049 |
 | 0030 | `11-cpuidle/0030-idle-entry-fixes.patch` | 空闲入口修正：不在 `__CPU_PM_CPU_IDLE_ENTER()` 内部返回；`need_resched()` 时不进入 idle | 0050、0051 |
-| 0031 | `12-misc/0031-small-alloc-micro-opts.patch` | Sultan 的小块分配与零碎优化：sync_file（含 ABI 修正）、kernfs、selinux、bpf、mbcache、binder 调试打印、uid_sys_stats、kallsyms | 0057、0058、0059、0060、0061、0062、0063、0064、0065 |
+| 0031a | `12-misc/0031a-sync-file.patch` | sync_file 调试名优化和 ABI 修正 | 0057、0058 |
+| 0031b | `12-misc/0031b-kernfs.patch` | kernfs 写缓冲区分配 | 0059 |
+| 0031c | `12-misc/0031c-selinux.patch` | SELinux 上下文缓冲区分配 | 0060 |
+| 0031d | `12-misc/0031d-bpf.patch` | BPF map 键值缓冲区分配 | 0061 |
+| 0031e | `12-misc/0031e-mbcache.patch` | mbcache 条目创建 | 0062 |
+| 0031f | `12-misc/0031f-binder.patch` | binder 调试输出 | 0063 |
+| 0031g | `12-misc/0031g-uid-stats.patch` | uid_sys_stats 锁替换 | 0064 |
+| 0031h | `12-misc/0031h-kallsyms.patch` | kallsyms 名称查询 | 0065 |
 | 0032 | `12-misc/0032-pwrkey-sync.patch` | 长按电源键 2 秒同步文件系统（`INPUT_PWRKEY_SYNC`，配置随补丁）；死机选项未开启 | 0068、0070 |
 | 0033 | `13-kmem/0033-kmem-cache-pools.patch` | kmem_cache 池：kernfs open node/file、cgroup cset link、dma_buf attachment、sync_file | 0071、0072、0073、0074 |
 | 0034 | `14-f2fs/0034-f2fs-file-offset-overflow.patch` | 文件偏移整数溢出防护；`1b8085235fe9` | 0080 |

@@ -2322,13 +2322,22 @@ static int f2fs_remount(struct super_block *sb, int *flags, char *data)
 	 */
 	if ((*flags & SB_RDONLY) || !test_opt(sbi, FLUSH_MERGE)) {
 		clear_opt(sbi, FLUSH_MERGE);
-		f2fs_destroy_flush_cmd_control(sbi, false);
-		need_restart_flush = true;
+		if (!(*flags & SB_RDONLY) && !SM_I(sbi)->fcc_info) {
+			/* The initial read-only mount skipped the flush counters. */
+			err = f2fs_create_flush_cmd_control(sbi);
+			if (err)
+				goto restore_ckpt;
+		} else if (SM_I(sbi)->fcc_info &&
+			   SM_I(sbi)->fcc_info->f2fs_issue_flush) {
+			f2fs_destroy_flush_cmd_control(sbi, false);
+			need_restart_flush = true;
+		}
 	} else {
+		need_stop_flush = !SM_I(sbi)->fcc_info ||
+				  !SM_I(sbi)->fcc_info->f2fs_issue_flush;
 		err = f2fs_create_flush_cmd_control(sbi);
 		if (err)
 			goto restore_ckpt;
-		need_stop_flush = true;
 	}
 
 	if (checkpoint_changed) {

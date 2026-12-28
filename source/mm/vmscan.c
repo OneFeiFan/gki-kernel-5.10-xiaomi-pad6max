@@ -36,6 +36,8 @@
 #include <linux/rmap.h>
 #include <linux/topology.h>
 #include <linux/cpu.h>
+#include <linux/cpufreq.h>
+#include <uapi/linux/sched/types.h>
 #include <linux/cpuset.h>
 #include <linux/compaction.h>
 #include <linux/notifier.h>
@@ -52,6 +54,9 @@
 #include <linux/printk.h>
 #include <linux/dax.h>
 #include <linux/psi.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/workqueue.h>
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -66,6 +71,7 @@
 
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/vmscan.h>
+#include <trace/hooks/mm.h>
 
 EXPORT_TRACEPOINT_SYMBOL_GPL(mm_vmscan_direct_reclaim_begin);
 EXPORT_TRACEPOINT_SYMBOL_GPL(mm_vmscan_direct_reclaim_end);
@@ -190,10 +196,6 @@ unsigned int sysctl_workingset_protection __read_mostly = 1;
 u8 sysctl_anon_min_ratio  __read_mostly = CONFIG_ANON_MIN_RATIO;
 u8 sysctl_clean_low_ratio __read_mostly = CONFIG_CLEAN_LOW_RATIO;
 u8 sysctl_clean_min_ratio __read_mostly = CONFIG_CLEAN_MIN_RATIO;
-static u64 sysctl_anon_min_ratio_kb  __read_mostly = 0;
-static u64 sysctl_clean_low_ratio_kb __read_mostly = 0;
-static u64 sysctl_clean_min_ratio_kb __read_mostly = 0;
-static u64 workingset_protection_prev_totalram __read_mostly = 0;
 
 /*
  * From 0 .. 200.  Higher means more swappy.
@@ -1037,6 +1039,258 @@ void putback_lru_page(struct page *page)
 	put_page(page);		/* drop ref from isolate */
 }
 
+#define YUDI_PROTECT_INTERVAL	20U
+
+static bool look_protect;
+module_param_named(look_protect, look_protect, bool, 0600);
+MODULE_PARM_DESC(look_protect, "Promote confirmed young neighbors in one inactive batch");
+
+#define YUDI_MAPPED_MIN	20
+
+static bool mapped_protect;
+module_param_named(mapped_protect, mapped_protect, bool, 0600);
+MODULE_PARM_DESC(mapped_protect, "Bounded protection of recently referenced shared pages");
+
+static atomic_long_t mapped_candidates = ATOMIC_LONG_INIT(0);
+static atomic_long_t mapped_kept = ATOMIC_LONG_INIT(0);
+static atomic_long_t mapped_promoted = ATOMIC_LONG_INIT(0);
+
+static bool yudi_mapped_vendor_hooks(void)
+{
+	return trace_android_vh_page_referenced_check_bypass_enabled() ||
+	       trace_android_vh_update_page_mapcount_enabled() ||
+	       trace_android_vh_add_page_to_lrulist_enabled() ||
+	       trace_android_vh_del_page_from_lrulist_enabled() ||
+	       trace_android_vh_page_should_be_protected_enabled() ||
+	       trace_android_vh_mark_page_accessed_enabled() ||
+	       trace_android_vh_do_traversal_lruvec_enabled() ||
+	       trace_android_vh_show_mapcount_pages_enabled();
+}
+
+static atomic_long_t look_scanned = ATOMIC_LONG_INIT(0);
+static atomic_long_t look_matched = ATOMIC_LONG_INIT(0);
+static atomic_long_t look_promoted = ATOMIC_LONG_INIT(0);
+
+struct yudi_scan {
+	struct yudi_look_window window;
+	unsigned int budget;
+	bool look;
+	bool mapped;
+};
+
+/* No extra protection for direct, memcg, retry or emergency scans. */
+static struct yudi_scan *yudi_scan_begin(struct yudi_scan *scan,
+					struct scan_control *sc, bool file,
+					unsigned long taken, bool floors)
+{
+	bool look = file && READ_ONCE(look_protect);
+	bool mapped = READ_ONCE(mapped_protect);
+
+	if (!look && !mapped)
+		return NULL;
+	if (floors || taken < YUDI_PROTECT_INTERVAL || !current_is_kswapd() ||
+	    cgroup_reclaim(sc) || sc->hibernation_mode ||
+	    !sc->may_unmap || sc->priority < DEF_PRIORITY - 2 ||
+	    sc->memcg_low_reclaim || sc->force_deactivate ||
+	    (sc->gfp_mask & GFP_KERNEL) != GFP_KERNEL)
+		return NULL;
+
+	scan->look = look && !yudi_look_vendor_hooks();
+	scan->mapped = mapped && !yudi_mapped_vendor_hooks();
+	if (!scan->look && !scan->mapped)
+		return NULL;
+	if (si_mem_available() <= (long)(totalram_pages() / 10))
+		return NULL;
+	scan->budget = taken / YUDI_PROTECT_INTERVAL;
+	scan->window.nr = 0;
+	scan->window.age = 0;
+	scan->window.scans = 0;
+	return scan;
+}
+
+static bool __maybe_unused yudi_look_take(struct yudi_look_window *window, unsigned long pfn)
+{
+	unsigned int i;
+
+	if (++window->age > 2 * YUDI_LOOK_RADIUS)
+		window->nr = 0;
+	for (i = 0; i < window->nr; i++) {
+		if (window->pfns[i] == pfn) {
+			window->pfns[i] = window->pfns[--window->nr];
+			return true;
+		}
+	}
+	return false;
+}
+
+static int __maybe_unused yudi_policy_show(struct seq_file *m, void *unused)
+{
+	seq_printf(m, "mapped_enabled %u\nmapped_vendor %u\n",
+		   READ_ONCE(mapped_protect), yudi_mapped_vendor_hooks());
+	seq_printf(m, "mapped_candidates %ld\nmapped_kept %ld\nmapped_promoted %ld\n",
+		   atomic_long_read(&mapped_candidates), atomic_long_read(&mapped_kept),
+		   atomic_long_read(&mapped_promoted));
+	seq_printf(m, "look_enabled %u\nlook_vendor %u\n",
+		   READ_ONCE(look_protect), yudi_look_vendor_hooks());
+	seq_printf(m, "look_scanned %ld\nlook_matched %ld\nlook_promoted %ld\n",
+		   atomic_long_read(&look_scanned), atomic_long_read(&look_matched),
+		   atomic_long_read(&look_promoted));
+	return 0;
+}
+
+/* The shared workqueue always runs with its own scheduling attributes. */
+static bool async_dedicated;
+static bool async_avoid_high;
+static bool async_fifo;
+module_param_named(async_dedicated, async_dedicated, bool, 0600);
+module_param_named(async_avoid_high, async_avoid_high, bool, 0600);
+module_param_named(async_fifo, async_fifo, bool, 0600);
+MODULE_PARM_DESC(async_dedicated, "Use a dedicated file retry thread per node");
+MODULE_PARM_DESC(async_avoid_high, "Exclude peak frequency CPUs during dedicated work");
+MODULE_PARM_DESC(async_fifo, "Allow occasional small dedicated batches at FIFO 1");
+
+struct file_reclaim_stats {
+	u64 dedicated_runs;
+	u64 affinity_runs;
+	u64 affinity_skips;
+	u64 fifo_runs;
+	u64 fifo_skips;
+	u64 restore_errors;
+	u64 fallbacks;
+};
+
+/*
+ * Only shrink_inactive_list transfers isolated file pages. No state lives
+ * in page->flags, vendor slots or the public rmap interfaces. Each worker
+ * gets a single retry and never contributes to the caller's synchronous
+ * reclaim progress.
+ */
+#define FILE_RECLAIM_LIMIT 4096UL
+
+struct file_reclaim_ctx {
+	unsigned long deferred;
+	bool worker;
+};
+
+struct file_reclaim_queue {
+	struct workqueue_struct *wq;
+	struct kthread_worker *thread;
+	struct kthread_work job;
+	struct file_reclaim_stats stats;
+	unsigned long next_fifo;
+	bool thread_failed;
+	bool slab_busy;
+	struct work_struct work;
+	struct list_head pages;
+	pg_data_t *pgdat;
+	unsigned long pending;
+	unsigned long busy;
+	unsigned long peak;
+	u64 handled;
+	u64 reclaimed;
+	u64 rejected;
+};
+
+static struct file_reclaim_queue file_queues[MAX_NUMNODES];
+/* Also serializes work submission with removal of a node's workqueue. */
+static DEFINE_SPINLOCK(file_reclaim_lock);
+static bool async_reclaim = IS_ENABLED(CONFIG_MMU);
+module_param_named(async_reclaim, async_reclaim, bool, 0644);
+MODULE_PARM_DESC(async_reclaim, "Retry contended inactive file pages in a worker");
+
+static bool file_reclaim_enabled(void)
+{
+	/* An existing vendor provider owns the whole trylock protocol. */
+	return IS_ENABLED(CONFIG_MMU) && READ_ONCE(async_reclaim) &&
+	       !trace_android_vh_page_trylock_set_enabled() &&
+	       !trace_android_vh_page_trylock_get_result_enabled() &&
+	       !trace_android_vh_page_trylock_clear_enabled() &&
+	       !trace_android_vh_do_page_trylock_enabled() &&
+	       !trace_android_vh_handle_failed_page_trylock_enabled();
+}
+
+static bool file_reclaim_allowed(struct scan_control *sc, bool file)
+{
+	const gfp_t mask = __GFP_FS | __GFP_IO;
+
+	/* Keep the final synchronous scan available under severe pressure. */
+	return file && sc->priority > 0 && sc->may_unmap &&
+	       !sc->hibernation_mode && !cgroup_reclaim(sc) &&
+	       (sc->gfp_mask & mask) == mask && file_reclaim_enabled();
+}
+
+static bool file_reclaim_candidate(struct page *page)
+{
+	return !PageAnon(page) && !PageSwapBacked(page) && page_mapping(page) &&
+	       page_mapped(page) && !PageDirty(page) && !PageWriteback(page) &&
+	       !PageMlocked(page) && !PageUnevictable(page);
+}
+
+static bool file_reclaim_fits(unsigned long pending, unsigned long busy,
+			      unsigned long nr)
+{
+	return nr && busy <= FILE_RECLAIM_LIMIT &&
+	       pending <= FILE_RECLAIM_LIMIT - busy &&
+	       nr <= FILE_RECLAIM_LIMIT - busy - pending;
+}
+
+/*
+ * The current batch is already in NR_ISOLATED_FILE. Do not retain it
+ * when too_many_isolated() would throttle a GFP_KERNEL direct reclaimer.
+ * Also bound our own charge in case of lagging node counters.
+ */
+static bool file_reclaim_headroom(pg_data_t *pgdat, unsigned long charge)
+{
+	unsigned long threshold = node_page_state(pgdat, NR_INACTIVE_FILE) >> 3;
+
+	return charge <= threshold &&
+	       node_page_state(pgdat, NR_ISOLATED_FILE) <= threshold;
+}
+
+/*
+ * Only the first submission to an idle queue, or the finishing consumer,
+ * can schedule a batch. Never let both executors detach the same list.
+ */
+static void file_reclaim_kick(struct file_reclaim_queue *q)
+{
+	lockdep_assert_held(&file_reclaim_lock);
+	if (READ_ONCE(async_dedicated)) {
+		if (q->thread && !q->thread_failed) {
+			kthread_queue_work(q->thread, &q->job);
+			return;
+		}
+		q->stats.fallbacks++;
+	}
+	queue_work(q->wq, &q->work);
+}
+
+/*
+ * The caller passes the isolation reference and must not touch a page
+ * after a successful transfer, even before shrink_page_list returns.
+ */
+static bool file_reclaim_enqueue(pg_data_t *pgdat, struct page *page,
+				 unsigned long nr)
+{
+	struct file_reclaim_queue *q = &file_queues[pgdat->node_id];
+	bool accepted = false;
+
+	spin_lock(&file_reclaim_lock);
+	if (q->wq && !q->slab_busy && file_reclaim_enabled() &&
+	    file_reclaim_fits(q->pending, q->busy, nr) &&
+	    file_reclaim_headroom(pgdat, q->pending + q->busy + nr)) {
+		list_add_tail(&page->lru, &q->pages);
+		q->pending += nr;
+		q->peak = max(q->peak, q->pending + q->busy);
+		if (!q->busy && q->pending == nr)
+			file_reclaim_kick(q);
+		accepted = true;
+	} else {
+		q->rejected += nr;
+	}
+	spin_unlock(&file_reclaim_lock);
+	return accepted;
+}
+
 enum page_references {
 	PAGEREF_RECLAIM,
 	PAGEREF_RECLAIM_CLEAN,
@@ -1045,8 +1299,11 @@ enum page_references {
 };
 
 static enum page_references page_check_references(struct page *page,
-						  struct scan_control *sc)
+						  struct scan_control *sc,
+						  bool *contended,
+						  struct yudi_scan *scan)
 {
+	bool neighbor = false;
 	int referenced_ptes, referenced_page;
 	unsigned long vm_flags;
 	bool should_protect = false;
@@ -1061,9 +1318,24 @@ static enum page_references page_check_references(struct page *page,
 	trace_android_vh_check_page_look_around_ref(page, &ret);
 	if (ret)
 		return ret;
-	referenced_ptes = page_referenced(page, 1, sc->target_mem_cgroup,
-					  &vm_flags);
-	referenced_page = TestClearPageReferenced(page);
+#if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS) && defined(CONFIG_MMU)
+	if (scan && scan->look && READ_ONCE(look_protect) &&
+	    !yudi_look_vendor_hooks() &&
+	    file_reclaim_candidate(page)) {
+		struct yudi_look_window *window = &scan->window;
+
+		neighbor = yudi_look_take(window, page_to_pfn(page));
+		if (neighbor)
+			atomic_long_inc(&look_matched);
+		referenced_ptes = yudi_page_referenced(page, &vm_flags,
+						       window->nr ? NULL : window);
+	} else
+#endif
+		referenced_ptes = page_referenced(page, 1, sc->target_mem_cgroup,
+						  &vm_flags);
+	/* Preserve the previous reference for a complete walk on retry. */
+	referenced_page = contended && referenced_ptes == -1 ? 0 :
+			  TestClearPageReferenced(page);
 	trace_android_vh_page_trylock_get_result(page, &trylock_fail);
 	if (trylock_fail)
 		return PAGEREF_KEEP;
@@ -1075,8 +1347,38 @@ static enum page_references page_check_references(struct page *page,
 		return PAGEREF_RECLAIM;
 
 	/* rmap lock contention: rotate */
-	if (referenced_ptes == -1)
+	if (referenced_ptes == -1) {
+		if (contended)
+			*contended = true;
 		return PAGEREF_KEEP;
+	}
+
+	/*
+	 * Never replace mapcount updates or skip reference aging. A shared
+	 * page needs real evidence of use. A past reference buys one pass
+	 * only, as TestClearPageReferenced() has already consumed it.
+	 * Charge only decisions that the normal scanner would not make.
+	 */
+	if (scan && scan->mapped && READ_ONCE(mapped_protect) &&
+	    (referenced_ptes || referenced_page) &&
+	    page_mapcount(page) >= YUDI_MAPPED_MIN &&
+	    ((PageAnon(page) && PageSwapBacked(page) && !PageSwapCache(page)) ||
+	     file_reclaim_candidate(page)) &&
+	    !yudi_mapped_vendor_hooks()) {
+		atomic_long_inc(&mapped_candidates);
+		if (!referenced_ptes) {
+			scan->budget--;
+			atomic_long_inc(&mapped_kept);
+			return PAGEREF_KEEP;
+		}
+		if (!referenced_page && referenced_ptes == 1 &&
+		    (!(vm_flags & VM_EXEC) || PageSwapBacked(page))) {
+			SetPageReferenced(page);
+			scan->budget--;
+			atomic_long_inc(&mapped_promoted);
+			return PAGEREF_ACTIVATE;
+		}
+	}
 
 	if (referenced_ptes) {
 		/*
@@ -1103,6 +1405,14 @@ static enum page_references page_check_references(struct page *page,
 		 */
 		if ((vm_flags & VM_EXEC) && !PageSwapBacked(page))
 			return PAGEREF_ACTIVATE;
+
+		if (neighbor && !(vm_flags & (VM_SPECIAL | VM_HUGETLB |
+					      VM_SEQ_READ | VM_RAND_READ)) &&
+		    READ_ONCE(look_protect) && !yudi_look_vendor_hooks()) {
+			scan->budget--;
+			atomic_long_inc(&look_promoted);
+			return PAGEREF_ACTIVATE;
+		}
 
 		return PAGEREF_KEEP;
 	}
@@ -1151,7 +1461,9 @@ static unsigned int shrink_page_list(struct list_head *page_list,
 				     struct pglist_data *pgdat,
 				     struct scan_control *sc,
 				     struct reclaim_stat *stat,
-				     bool ignore_references)
+				     bool ignore_references,
+				     struct file_reclaim_ctx *retry,
+				     struct yudi_scan *scan)
 {
 	LIST_HEAD(ret_pages);
 	LIST_HEAD(free_pages);
@@ -1167,6 +1479,7 @@ static unsigned int shrink_page_list(struct list_head *page_list,
 		struct page *page;
 		enum page_references references = PAGEREF_RECLAIM;
 		bool dirty, writeback, may_enter_fs;
+		bool can_retry, defer = false;
 		unsigned int nr_pages;
 
 		cond_resched();
@@ -1204,6 +1517,12 @@ static unsigned int shrink_page_list(struct list_head *page_list,
 		 * is all dirty unqueued pages.
 		 */
 		page_check_dirty_writeback(page, &dirty, &writeback);
+		/* Also respect filesystem dirty state outside the page flags. */
+		can_retry = retry && !dirty && !writeback &&
+			    file_reclaim_candidate(page);
+		if (retry && retry->worker &&
+		    (!can_retry || !file_reclaim_enabled()))
+			goto keep_locked;
 		if (dirty || writeback)
 			stat->nr_dirty++;
 
@@ -1300,8 +1619,15 @@ static unsigned int shrink_page_list(struct list_head *page_list,
 			}
 		}
 
-		if (!ignore_references)
-			references = page_check_references(page, sc);
+		if (!ignore_references) {
+			bool eligible = scan && scan->budget && !PageCompound(page) &&
+					!PageKsm(page) && page_mapped(page) &&
+					!dirty && !writeback;
+
+			references = page_check_references(page, sc,
+						can_retry ? &defer : NULL,
+						eligible ? scan : NULL);
+		}
 
 		switch (references) {
 		case PAGEREF_ACTIVATE:
@@ -1383,13 +1709,25 @@ static unsigned int shrink_page_list(struct list_head *page_list,
 		if (page_mapped(page)) {
 			enum ttu_flags flags = TTU_BATCH_FLUSH;
 			bool was_swapbacked = PageSwapBacked(page);
+			bool contended = false;
+			bool unmapped;
 
 			if (unlikely(PageTransHuge(page)))
 				flags |= TTU_SPLIT_HUGE_PMD;
 			if (!ignore_references)
 				trace_android_vh_page_trylock_set(page);
-			if (!try_to_unmap(page, flags)) {
+			if (IS_ENABLED(CONFIG_MMU) && can_retry && !PageTransHuge(page))
+				unmapped = try_to_unmap_file_nowait(page, &contended);
+			else
+				unmapped = try_to_unmap(page, flags);
+			if (!unmapped) {
 				stat->nr_unmap_fail += nr_pages;
+				if (contended) {
+					if (references == PAGEREF_RECLAIM_CLEAN)
+						SetPageReferenced(page);
+					defer = true;
+					goto keep_locked;
+				}
 				if (!was_swapbacked && PageSwapBacked(page))
 					stat->nr_lazyfree_fail += nr_pages;
 				goto activate_locked;
@@ -1573,7 +1911,14 @@ keep_locked:
 		 * so that ignore page_trylock_result.
 		 */
 		trace_android_vh_page_trylock_get_result(page, &page_trylock_result);
+		if (defer && (retry->worker || PageActive(page) ||
+			      !file_reclaim_candidate(page)))
+			defer = false;
 		unlock_page(page);
+		if (defer && file_reclaim_enqueue(pgdat, page, nr_pages)) {
+			retry->deferred += nr_pages;
+			continue;
+		}
 keep:
 		list_add(&page->lru, &ret_pages);
 		VM_BUG_ON_PAGE(PageLRU(page) || PageUnevictable(page), page);
@@ -1589,6 +1934,293 @@ keep:
 	count_vm_events(PGACTIVATE, pgactivate);
 
 	return nr_reclaimed;
+}
+
+struct file_reclaim_sched {
+	cpumask_t saved;
+	cpumask_t applied;
+	bool dedicated;
+	bool affinity;
+	bool fifo;
+	bool want_affinity;
+	bool want_fifo;
+	bool failed;
+};
+
+/* Recheck after migration, as in sched_setaffinity(). */
+static bool file_reclaim_bind(cpumask_t *target)
+{
+	cpumask_t allowed;
+
+	for (;;) {
+		if (set_cpus_allowed_ptr(current, target))
+			return false;
+		cpuset_cpus_allowed(current, &allowed);
+		if (cpumask_subset(target, &allowed))
+			return true;
+		/* A concurrent cpuset change takes precedence over the hint. */
+		if (!cpumask_and(target, target, &allowed))
+			cpumask_copy(target, &allowed);
+	}
+}
+
+/*
+ * Compare hardware maxima rather than transient policy limits. Exclude
+ * all tied peaks. Missing data or a uniform cluster leaves affinity alone.
+ */
+static bool file_reclaim_affinity(cpumask_t *saved, cpumask_t *applied)
+{
+	cpumask_t lower;
+	unsigned int peak = 0;
+	int cpu;
+
+	cpumask_copy(saved, current->cpus_ptr);
+	cpuset_cpus_allowed(current, &lower);
+	cpumask_and(&lower, &lower, saved);
+	cpumask_and(&lower, &lower, cpu_active_mask);
+	for_each_cpu(cpu, &lower) {
+		unsigned int freq = cpufreq_get_hw_max_freq(cpu);
+
+		if (!freq)
+			return false;
+		peak = max(peak, freq);
+	}
+	for_each_cpu(cpu, &lower) {
+		unsigned int freq = cpufreq_get_hw_max_freq(cpu);
+
+		if (!freq || freq > peak)
+			return false;
+		if (freq == peak)
+			cpumask_clear_cpu(cpu, &lower);
+	}
+	if (cpumask_empty(&lower) || !cpumask_equal(saved, current->cpus_ptr))
+		return false;
+	cpumask_copy(applied, &lower);
+	return file_reclaim_bind(applied);
+}
+
+static void file_reclaim_enter(struct file_reclaim_queue *q,
+			       struct file_reclaim_sched *state, unsigned long nr)
+{
+	struct sched_param param = { .sched_priority = 1 };
+
+	/* The dispatch decision predates any runtime change in policy. */
+	state->dedicated = true;
+	if (!READ_ONCE(async_dedicated))
+		return;
+	state->want_affinity = READ_ONCE(async_avoid_high);
+	if (state->want_affinity)
+		state->affinity = file_reclaim_affinity(&state->saved, &state->applied);
+
+	/* Limit FIFO requests by batch size and cooldown. */
+	state->want_fifo = READ_ONCE(async_fifo);
+	if (state->want_fifo && nr <= SWAP_CLUSTER_MAX &&
+	    time_after_eq(jiffies, q->next_fifo) &&
+	    current->policy == SCHED_NORMAL &&
+	    !sched_setscheduler_nocheck(current, SCHED_FIFO, &param)) {
+		state->fifo = true;
+		q->next_fifo = jiffies + msecs_to_jiffies(100);
+	}
+}
+
+static void file_reclaim_leave(struct file_reclaim_sched *state)
+{
+	if (state->fifo) {
+		struct sched_param param = { .sched_priority = 0 };
+
+		if (sched_setscheduler_nocheck(current, SCHED_NORMAL, &param)) {
+			sched_set_normal(current, 0);
+			state->failed = true;
+		}
+	}
+	/* Do not overwrite a new binding installed during this batch. */
+	if (state->affinity && cpumask_equal(current->cpus_ptr, &state->applied)) {
+		cpumask_t allowed;
+
+		cpuset_cpus_allowed(current, &allowed);
+		if (!cpumask_and(&allowed, &allowed, &state->saved))
+			return;
+		if (!file_reclaim_bind(&allowed))
+			state->failed = true;
+	}
+}
+
+static void file_reclaim_batch(struct file_reclaim_queue *q, bool dedicated)
+{
+	struct file_reclaim_sched state = {};
+	struct scan_control sc = {
+		.gfp_mask = GFP_KERNEL,
+		.priority = DEF_PRIORITY,
+		.may_unmap = 1,
+	};
+	struct file_reclaim_ctx retry = { .worker = true };
+	struct reclaim_stat stat;
+	unsigned long nr, reclaimed = 0;
+	unsigned int noreclaim;
+	bool running;
+	LIST_HEAD(pages);
+
+	/* One work item per node. Never hold the queue lock over reclaim. */
+	spin_lock(&file_reclaim_lock);
+	list_splice_init(&q->pages, &pages);
+	nr = q->pending;
+	q->pending = 0;
+	q->busy = nr;
+	running = q->wq && file_reclaim_enabled();
+	spin_unlock(&file_reclaim_lock);
+
+	/* Shutdown can find the queue already drained. */
+	if (!nr)
+		return;
+
+	/* A stopped queue returns ownership to the LRU without starting IO. */
+	if (running) {
+		if (dedicated)
+			file_reclaim_enter(q, &state, nr);
+		fs_reclaim_acquire(sc.gfp_mask);
+		noreclaim = memalloc_noreclaim_save();
+		set_task_reclaim_state(current, &sc.reclaim_state);
+		reclaimed = shrink_page_list(&pages, q->pgdat, &sc, &stat,
+					     false, &retry, NULL);
+		set_task_reclaim_state(current, NULL);
+		memalloc_noreclaim_restore(noreclaim);
+		fs_reclaim_release(sc.gfp_mask);
+		if (dedicated)
+			file_reclaim_leave(&state);
+	}
+
+	while (!list_empty(&pages)) {
+		struct page *page = lru_to_page(&pages);
+
+		list_del(&page->lru);
+		putback_lru_page(page);
+	}
+	mod_node_page_state(q->pgdat, NR_ISOLATED_FILE, -(long)nr);
+
+	spin_lock(&file_reclaim_lock);
+	q->busy = 0;
+	q->handled += nr;
+	q->reclaimed += reclaimed;
+	if (state.dedicated) {
+		q->stats.dedicated_runs++;
+		q->stats.affinity_runs += state.affinity;
+		q->stats.affinity_skips += state.want_affinity && !state.affinity;
+		q->stats.fifo_runs += state.fifo;
+		q->stats.fifo_skips += state.want_fifo && !state.fifo;
+		if (state.failed) {
+			q->stats.restore_errors++;
+			q->thread_failed = true;
+		}
+	}
+	if (q->pending && q->wq)
+		file_reclaim_kick(q);
+	spin_unlock(&file_reclaim_lock);
+}
+
+static void file_reclaim_work(struct work_struct *work)
+{
+	file_reclaim_batch(container_of(work, struct file_reclaim_queue, work), false);
+}
+
+static void file_reclaim_job(struct kthread_work *job)
+{
+	file_reclaim_batch(container_of(job, struct file_reclaim_queue, job), true);
+}
+
+static void file_reclaim_start(pg_data_t *pgdat)
+{
+	struct file_reclaim_queue *q = &file_queues[pgdat->node_id];
+	struct workqueue_struct *wq;
+	struct kthread_worker *thread;
+
+	if (!IS_ENABLED(CONFIG_MMU))
+		return;
+	wq = alloc_workqueue("kshrink_lruvecd%d", WQ_UNBOUND | WQ_MEM_RECLAIM,
+			     1, pgdat->node_id);
+	if (!wq) {
+		pr_warn("No file reclaim worker on node %d\n", pgdat->node_id);
+		return;
+	}
+
+	/* Do not allocate the alternate executor under memory pressure. */
+	thread = kthread_create_worker(0, "yudi_reclaim/%d", pgdat->node_id);
+	if (IS_ERR(thread))
+		thread = NULL;
+	kthread_init_work(&q->job, file_reclaim_job);
+	INIT_WORK(&q->work, file_reclaim_work);
+	INIT_LIST_HEAD(&q->pages);
+	spin_lock(&file_reclaim_lock);
+	q->thread = thread;
+	q->thread_failed = false;
+	q->next_fifo = jiffies;
+	q->pgdat = pgdat;
+	WRITE_ONCE(q->wq, wq);
+	spin_unlock(&file_reclaim_lock);
+}
+
+static void file_reclaim_stop(int nid)
+{
+	struct file_reclaim_queue *q = &file_queues[nid];
+	struct workqueue_struct *wq;
+	struct kthread_worker *thread;
+
+	spin_lock(&file_reclaim_lock);
+	wq = q->wq;
+	thread = q->thread;
+	q->thread = NULL;
+	WRITE_ONCE(q->wq, NULL);
+	spin_unlock(&file_reclaim_lock);
+
+	/* No new submission can race destruction. Drain instead of cancel. */
+	if (wq)
+		destroy_workqueue(wq);
+	if (thread)
+		kthread_destroy_worker(thread);
+	/* A busy consumer cannot resubmit arrivals once wq is NULL. */
+	if (wq)
+		file_reclaim_batch(q, false);
+}
+
+static int __maybe_unused file_reclaim_show(struct seq_file *m, void *unused)
+{
+	int nid;
+
+	seq_printf(m, "enabled %u\nprovider_allowed %u\n",
+		   READ_ONCE(async_reclaim), file_reclaim_enabled());
+	seq_printf(m, "dedicated %u\navoid_high %u\nfifo %u\n",
+		   READ_ONCE(async_dedicated), READ_ONCE(async_avoid_high),
+		   READ_ONCE(async_fifo));
+	for_each_node(nid) {
+		struct file_reclaim_queue *q = &file_queues[nid];
+		unsigned long pending, busy, peak;
+		u64 handled, reclaimed, rejected;
+		struct file_reclaim_stats stats;
+		bool online, thread_ready;
+
+		spin_lock(&file_reclaim_lock);
+		stats = q->stats;
+		thread_ready = q->thread && !q->thread_failed;
+		online = !!q->wq;
+		pending = q->pending;
+		busy = q->busy;
+		peak = q->peak;
+		handled = q->handled;
+		reclaimed = q->reclaimed;
+		rejected = q->rejected;
+		spin_unlock(&file_reclaim_lock);
+
+		seq_printf(m, "node %d online %u limit %lu pending %lu busy %lu peak %lu",
+			   nid, online, FILE_RECLAIM_LIMIT, pending, busy, peak);
+		seq_printf(m, " handled %llu reclaimed %llu rejected %llu",
+			   handled, reclaimed, rejected);
+		seq_printf(m, " thread_ready %u dedicated_runs %llu affinity_runs %llu",
+			   thread_ready, stats.dedicated_runs, stats.affinity_runs);
+		seq_printf(m, " affinity_skips %llu fifo_runs %llu fifo_skips %llu",
+			   stats.affinity_skips, stats.fifo_runs, stats.fifo_skips);
+		seq_printf(m, " restore_errors %llu fallbacks %llu\n",
+			   stats.restore_errors, stats.fallbacks);
+	}
+	return 0;
 }
 
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
@@ -1613,7 +2245,7 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 	}
 
 	nr_reclaimed = shrink_page_list(&clean_pages, zone->zone_pgdat, &sc,
-					&stat, true);
+					&stat, true, NULL, NULL);
 	list_splice(&clean_pages, page_list);
 	mod_node_page_state(zone->zone_pgdat, NR_ISOLATED_FILE,
 			    -(long)nr_reclaimed);
@@ -2015,13 +2647,16 @@ static int current_may_throttle(void)
  */
 static noinline_for_stack unsigned long
 shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
-		     struct scan_control *sc, enum lru_list lru)
+		     struct scan_control *sc, enum lru_list lru, bool floors)
 {
+	struct yudi_scan batch, *scan;
 	LIST_HEAD(page_list);
 	unsigned long nr_scanned;
 	unsigned int nr_reclaimed = 0;
 	unsigned long nr_taken;
 	struct reclaim_stat stat;
+	struct file_reclaim_ctx retry = {};
+	struct file_reclaim_ctx *ctx = NULL;
 	bool file = is_file_lru(lru);
 	enum vm_event_item item;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
@@ -2059,14 +2694,23 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
 	if (nr_taken == 0)
 		return 0;
 
-	nr_reclaimed = shrink_page_list(&page_list, pgdat, sc, &stat, false);
+	if (file_reclaim_allowed(sc, file) &&
+	    READ_ONCE(file_queues[pgdat->node_id].wq))
+		ctx = &retry;
+	scan = yudi_scan_begin(&batch, sc, file, nr_taken, floors);
+	nr_reclaimed = shrink_page_list(&page_list, pgdat, sc, &stat, false,
+					ctx, scan);
+	if (scan && scan->window.scans)
+		atomic_long_add(scan->window.scans, &look_scanned);
 	trace_android_vh_handle_failed_page_trylock(&page_list);
 
 	spin_lock_irq(&pgdat->lru_lock);
 
 	move_pages_to_lru(lruvec, &page_list);
 
-	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, -nr_taken);
+	/* The worker owns the rest of the isolation charge. */
+	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file,
+			      -(long)(nr_taken - retry.deferred));
 	lru_note_cost(lruvec, file, stat.nr_pageout);
 	item = current_is_kswapd() ? PGSTEAL_KSWAPD : PGSTEAL_DIRECT;
 	if (!cgroup_reclaim(sc))
@@ -2122,8 +2766,6 @@ static void shrink_active_list(unsigned long nr_to_scan,
 	unsigned nr_rotated = 0;
 	int file = is_file_lru(lru);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
-	bool bypass = false;
-	bool should_protect = false;
 
 	lru_add_drain();
 
@@ -2141,6 +2783,10 @@ static void shrink_active_list(unsigned long nr_to_scan,
 	spin_unlock_irq(&pgdat->lru_lock);
 
 	while (!list_empty(&l_hold)) {
+		/* A vendor hook may set a flag only on a positive match. */
+		bool bypass = false;
+		bool should_protect = false;
+
 		cond_resched();
 		page = lru_to_page(&l_hold);
 		list_del(&page->lru);
@@ -2247,7 +2893,7 @@ unsigned long reclaim_pages(struct list_head *page_list)
 
 		nr_reclaimed += shrink_page_list(&node_page_list,
 						NODE_DATA(nid),
-						&sc, &dummy_stat, false);
+						&sc, &dummy_stat, false, NULL, NULL);
 		while (!list_empty(&node_page_list)) {
 			page = lru_to_page(&node_page_list);
 			list_del(&page->lru);
@@ -2260,7 +2906,7 @@ unsigned long reclaim_pages(struct list_head *page_list)
 	if (!list_empty(&node_page_list)) {
 		nr_reclaimed += shrink_page_list(&node_page_list,
 						NODE_DATA(nid),
-						&sc, &dummy_stat, false);
+						&sc, &dummy_stat, false, NULL, NULL);
 		while (!list_empty(&node_page_list)) {
 			page = lru_to_page(&node_page_list);
 			list_del(&page->lru);
@@ -2273,7 +2919,8 @@ unsigned long reclaim_pages(struct list_head *page_list)
 EXPORT_SYMBOL_GPL(reclaim_pages);
 
 static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
-				 struct lruvec *lruvec, struct scan_control *sc)
+				 struct lruvec *lruvec, struct scan_control *sc,
+				 bool floors)
 {
 	if (is_active_lru(lru)) {
 		if (sc->may_deactivate & (1 << is_file_lru(lru)))
@@ -2283,7 +2930,7 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 		return 0;
 	}
 
-	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru);
+	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru, floors);
 }
 
 /*
@@ -2341,51 +2988,34 @@ out:
 	return inactive * inactive_ratio < active;
 }
 
-static bool can_reclaim_anon_pages(struct mem_cgroup *memcg, int nid, struct scan_control *sc)
-{
-	if (sc->may_swap && mem_cgroup_get_nr_swap_pages(memcg) > 0)
-		return true;
-	return false;
-}
-
 static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
 {
-	unsigned long node_mem_total;
+	u8 anon_min = READ_ONCE(sysctl_anon_min_ratio);
+	u8 clean_low = READ_ONCE(sysctl_clean_low_ratio);
+	u8 clean_min = READ_ONCE(sysctl_clean_min_ratio);
 	struct sysinfo i;
+	u64 total;
 
-	if (!(sysctl_workingset_protection)) {
-		sc->anon_below_min = 0;
-		sc->clean_below_low = 0;
-		sc->clean_below_min = 0;
+	sc->anon_below_min = 0;
+	sc->clean_below_low = 0;
+	sc->clean_below_min = 0;
+	if (!READ_ONCE(sysctl_workingset_protection) ||
+	    !(anon_min || clean_low || clean_min))
 		return;
-	}
 
-	if (likely(sysctl_anon_min_ratio  ||
-	           sysctl_clean_low_ratio ||
-		       sysctl_clean_min_ratio)) {
+	/* Keep page thresholds local to this node and scan. */
 #ifdef CONFIG_NUMA
-		si_meminfo_node(&i, pgdat->node_id);
-#else //CONFIG_NUMA
-		si_meminfo(&i);
-#endif //CONFIG_NUMA
-		node_mem_total = i.totalram;
-
-		if (unlikely(workingset_protection_prev_totalram != node_mem_total)) {
-			sysctl_anon_min_ratio_kb  =
-				node_mem_total * sysctl_anon_min_ratio  / 100;
-			sysctl_clean_low_ratio_kb =
-				node_mem_total * sysctl_clean_low_ratio / 100;
-			sysctl_clean_min_ratio_kb =
-				node_mem_total * sysctl_clean_min_ratio / 100;
-			workingset_protection_prev_totalram = node_mem_total;
-		}
-	}
+	si_meminfo_node(&i, pgdat->node_id);
+#else
+	si_meminfo(&i);
+#endif
+	total = i.totalram;
 
 	/*
 	 * Check the number of anonymous pages to protect them from
 	 * reclaiming if their amount is below the specified.
 	 */
-	if (sysctl_anon_min_ratio) {
+	if (anon_min) {
 		unsigned long reclaimable_anon;
 
 		reclaimable_anon =
@@ -2393,15 +3023,14 @@ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control 
 			node_page_state(pgdat, NR_INACTIVE_ANON) +
 			node_page_state(pgdat, NR_ISOLATED_ANON);
 
-		sc->anon_below_min = reclaimable_anon < sysctl_anon_min_ratio_kb;
-	} else
-		sc->anon_below_min = 0;
+		sc->anon_below_min = reclaimable_anon < total * anon_min / 100;
+	}
 
 	/*
 	 * Check the number of clean file pages to protect them from
 	 * reclaiming if their amount is below the specified.
 	 */
-	if (sysctl_clean_low_ratio || sysctl_clean_min_ratio) {
+	if (clean_low || clean_min) {
 		unsigned long reclaimable_file, dirty, clean;
 
 		reclaimable_file =
@@ -2418,11 +3047,8 @@ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control 
 		else
 			clean = 0;
 
-		sc->clean_below_low = clean < sysctl_clean_low_ratio_kb;
-		sc->clean_below_min = clean < sysctl_clean_min_ratio_kb;
-	} else {
-		sc->clean_below_low = 0;
-		sc->clean_below_min = 0;
+		sc->clean_below_low = clean < total * clean_low / 100;
+		sc->clean_below_min = clean < total * clean_min / 100;
 	}
 }
 
@@ -2662,18 +3288,6 @@ out:
 	}
 }
 
-int vm_workingset_protection_update_handler(struct ctl_table *table, int write,
-		void *buffer, size_t *lenp, loff_t *ppos)
-{
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
-	if (ret || !write)
-		return ret;
-
-	workingset_protection_prev_totalram = 0;
-
-	return 0;
-}
-
 static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	unsigned long nr[NR_LRU_LISTS];
@@ -2684,42 +3298,37 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	unsigned long nr_to_reclaim = sc->nr_to_reclaim;
 	bool proportional_reclaim;
 	struct blk_plug plug;
+	bool anon_min = sc->anon_below_min;
+	bool clean_min = sc->clean_below_min;
+	bool clean_low = sc->clean_below_low;
 
 	get_scan_count(lruvec, sc, nr);
 
 	/*
-	 * le9uo's hard watermarks can zero every scan target when all
-	 * evictable LRUs are below their floors. Without a fallback the
-	 * scan makes no progress, priority drops, and the node can only
-	 * exit through OOM. Refill only when every target is zero so the
-	 * normal SCAN_ANON/SCAN_FILE steering is preserved.
+	 * A floor can suppress every eligible list, including the only
+	 * reclaimable file list on a swapless memcg. Retry with the normal
+	 * scanner so swap policy and memory.low/min scaling still apply.
+	 * Keep the floors relaxed through shrink_page_list(), locally to
+	 * this lruvec, not for the following memcgs.
 	 */
-	{
-		bool all_zero = true;
+	if (anon_min || clean_min || clean_low) {
+		bool empty = true;
 
+		/* Match the loop below. An active anon target alone cannot start it. */
 		for_each_evictable_lru(lru) {
-			if (nr[lru]) {
-				all_zero = false;
+			if (lru == LRU_ACTIVE_ANON)
+				continue;
+			/* A protection floor can assign a target to an empty list. */
+			if (nr[lru] && lruvec_lru_size(lruvec, lru, sc->reclaim_idx)) {
+				empty = false;
 				break;
 			}
 		}
-		if (all_zero) {
-			/* Anonymous pages cannot be reclaimed without swap. */
-			bool can_anon = sc->may_swap &&
-				can_reclaim_anon_pages(lruvec_memcg(lruvec),
-						       lruvec_pgdat(lruvec)->node_id,
-						       sc);
-
-			for_each_evictable_lru(lru) {
-				unsigned long size;
-
-				if (!is_file_lru(lru) && !can_anon)
-					continue;
-				size = lruvec_lru_size(lruvec, lru,
-						       sc->reclaim_idx);
-				if (size)
-					nr[lru] = size / (1UL << sc->priority);
-			}
+		if (empty) {
+			sc->anon_below_min = 0;
+			sc->clean_below_min = 0;
+			sc->clean_below_low = 0;
+			get_scan_count(lruvec, sc, nr);
 		}
 	}
 
@@ -2751,8 +3360,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
 				nr[lru] -= nr_to_scan;
 
-				nr_reclaimed += shrink_list(lru, nr_to_scan,
-							    lruvec, sc);
+				nr_reclaimed += shrink_list(lru, nr_to_scan, lruvec, sc,
+							    anon_min || clean_min || clean_low);
 			}
 		}
 
@@ -2820,6 +3429,10 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	if (total_swap_pages && inactive_is_low(lruvec, LRU_INACTIVE_ANON))
 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
 				   sc, LRU_ACTIVE_ANON);
+
+	sc->anon_below_min = anon_min;
+	sc->clean_below_min = clean_min;
+	sc->clean_below_low = clean_low;
 }
 
 /* Use reclaim/compaction for costly allocs or under memory pressure */
@@ -2893,6 +3506,115 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 	return inactive_lru_pages > pages_for_compaction;
 }
 
+/*
+ * Share the node's existing reclaim workqueue and its hot-remove drain.
+ * Never hand off a non-root css or retain the caller's scan_control.
+ */
+struct yudi_slab_work {
+	struct work_struct work;
+	struct mem_cgroup *root;
+	unsigned long next;
+	gfp_t mask;
+	int nid;
+	int priority;
+	u64 queued;
+	u64 completed;
+	u64 pages;
+	u64 pressure;
+	u64 occupied;
+	u64 limited;
+	u64 vendor;
+};
+
+static struct yudi_slab_work slab_jobs[MAX_NUMNODES];
+static bool async_slab;
+module_param_named(async_slab, async_slab, bool, 0600);
+MODULE_PARM_DESC(async_slab, "Defer occasional global kswapd shrinker passes");
+
+static void yudi_slab_worker(struct work_struct *work)
+{
+	struct yudi_slab_work *job = container_of(work, struct yudi_slab_work, work);
+	struct reclaim_state state = {};
+	unsigned int noreclaim;
+
+	/* An accepted pass must run even on disable or node shutdown. */
+	fs_reclaim_acquire(job->mask);
+	noreclaim = memalloc_noreclaim_save();
+	set_task_reclaim_state(current, &state);
+	shrink_slab(job->mask, job->nid, job->root, job->priority);
+	set_task_reclaim_state(current, NULL);
+	memalloc_noreclaim_restore(noreclaim);
+	fs_reclaim_release(job->mask);
+
+	/* shrink_slab() reports objects or a contention sentinel, not pages. */
+	spin_lock(&file_reclaim_lock);
+	job->pages += state.reclaimed_slab;
+	job->completed++;
+	file_queues[job->nid].slab_busy = false;
+	spin_unlock(&file_reclaim_lock);
+}
+
+static bool yudi_defer_slab(pg_data_t *pgdat, struct scan_control *sc,
+			    struct mem_cgroup *memcg)
+{
+	struct file_reclaim_queue *q = &file_queues[pgdat->node_id];
+	struct yudi_slab_work *job = &slab_jobs[pgdat->node_id];
+	const gfp_t mask = __GFP_FS | __GFP_IO;
+	bool accepted = false;
+
+	/* Other threads can borrow PF_KSWAPD. Only the primary may submit. */
+	if (!READ_ONCE(async_slab) || current != READ_ONCE(pgdat->kswapd) ||
+	    cgroup_reclaim(sc) || (memcg && !mem_cgroup_is_root(memcg)))
+		return false;
+
+	spin_lock(&file_reclaim_lock);
+	if (trace_android_vh_shrink_slab_bypass_enabled()) {
+		job->vendor++;
+	} else if (sc->order || sc->priority < DEF_PRIORITY - 2 ||
+		   !sc->may_writepage || !sc->may_swap || sc->hibernation_mode ||
+		   (sc->gfp_mask & mask) != mask || READ_ONCE(pgdat->kswapd_failures) ||
+		   sc->nr_reclaimed < SWAP_CLUSTER_MAX) {
+		job->pressure++;
+	} else if (!q->wq || q->pending || q->busy || q->slab_busy) {
+		job->occupied++;
+	} else if (time_before(jiffies, job->next)) {
+		job->limited++;
+	} else {
+		job->root = memcg;
+		job->mask = sc->gfp_mask;
+		job->priority = sc->priority;
+		job->nid = pgdat->node_id;
+		accepted = queue_work(q->wq, &job->work);
+		if (accepted) {
+			q->slab_busy = true;
+			job->queued++;
+			job->next = jiffies + HZ;
+		} else {
+			job->occupied++;
+		}
+	}
+	spin_unlock(&file_reclaim_lock);
+	return accepted;
+}
+
+static int __maybe_unused yudi_slab_show(struct seq_file *m, void *unused)
+{
+	int nid;
+
+	seq_printf(m, "enabled %u vendor_hooks %u\n", READ_ONCE(async_slab),
+		   trace_android_vh_shrink_slab_bypass_enabled());
+	for_each_node_state(nid, N_MEMORY) {
+		struct yudi_slab_work *job = &slab_jobs[nid];
+
+		spin_lock(&file_reclaim_lock);
+		seq_printf(m, "node %d busy %u queued %llu completed %llu pages %llu pressure %llu occupied %llu limited %llu vendor %llu\n",
+			   nid, file_queues[nid].slab_busy, job->queued, job->completed,
+			   job->pages, job->pressure, job->occupied, job->limited, job->vendor);
+		spin_unlock(&file_reclaim_lock);
+	}
+	return 0;
+}
+
 static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *target_memcg = sc->target_mem_cgroup;
@@ -2939,17 +3661,14 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 			memcg_memory_event(memcg, MEMCG_LOW);
 		}
 
-		if (sysctl_workingset_protection && sc->clean_below_min && 
-			!can_reclaim_anon_pages(memcg, pgdat->node_id, sc))
-			continue;
-
 		reclaimed = sc->nr_reclaimed;
 		scanned = sc->nr_scanned;
 
 		shrink_lruvec(lruvec, sc);
 
-		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
-			    sc->priority);
+		if (!yudi_defer_slab(pgdat, sc, memcg))
+			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+				    sc->priority);
 
 		/* Record the group's reclaim efficiency */
 		vmpressure(sc->gfp_mask, memcg, false,
@@ -4379,40 +5098,51 @@ unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
 int kswapd_run(int nid)
 {
 	pg_data_t *pgdat = NODE_DATA(nid);
+	struct kcompress_t *kc = &kcompress_data[nid];
 	int ret = 0;
 
 	if (pgdat->kswapd)
 		return 0;
 
-	if (kswapd_threads > 1)
-		return kswapd_per_node_run(nid);
-
-	pgdat->kswapd = kthread_run(kswapd, pgdat, "kswapd%d", nid);
-	if (IS_ERR(pgdat->kswapd)) {
-		/* failure at boot is fatal */
-		BUG_ON(system_state < SYSTEM_RUNNING);
-		pr_err("Failed to start kswapd on node %d\n", nid);
-		ret = PTR_ERR(pgdat->kswapd);
-		pgdat->kswapd = NULL;
+	if (kswapd_threads > 1) {
+		ret = kswapd_per_node_run(nid);
+		if (!pgdat->kswapd)
+			return ret;
+	} else {
+		pgdat->kswapd = kthread_run(kswapd, pgdat, "kswapd%d", nid);
+		if (IS_ERR(pgdat->kswapd)) {
+			BUG_ON(system_state < SYSTEM_RUNNING);
+			pr_err("Failed to start kswapd on node %d\n", nid);
+			ret = PTR_ERR(pgdat->kswapd);
+			pgdat->kswapd = NULL;
+			return ret;
+		}
 	}
 
-	ret = kfifo_alloc(&kcompress_data[nid].kcompress_fifo,
-			KCOMPRESS_FIFO_SIZE * sizeof(struct page *),
-			GFP_KERNEL);
-	if (ret) {
-		pr_err("%s: fail to kfifo_alloc\n", __func__);
+	INIT_WORK(&slab_jobs[nid].work, yudi_slab_worker);
+	slab_jobs[nid].next = jiffies;
+	file_reclaim_start(pgdat);
+
+	/* The !SWAP stub exits immediately and cannot drain a FIFO. */
+	if (!IS_ENABLED(CONFIG_SWAP))
+		return ret;
+
+	/* Compression is optional. Keep the original kswapd result. */
+	if (kfifo_alloc(&kc->kcompress_fifo,
+			KCOMPRESS_FIFO_SIZE * sizeof(struct page *), GFP_KERNEL)) {
+		pr_warn("No kcompressd FIFO on node %d, using synchronous swap\n", nid);
 		return ret;
 	}
 
-	kcompress_data[nid].kcompressd = kthread_create_on_node(kcompressd, pgdat, nid,
-			"kcompressd%d", nid);
-	if (IS_ERR(kcompress_data[nid].kcompressd)) {
-		pr_err("Failed to start kcompressd on node %d，ret=%ld\n",
-				nid, PTR_ERR(kcompress_data[nid].kcompressd));
-		kcompress_data[nid].kcompressd = NULL;
-		kfifo_free(&kcompress_data[nid].kcompress_fifo);
+	kc->kcompressd = kthread_create_on_node(kcompressd, pgdat, nid,
+					       "kcompressd%d", nid);
+	if (IS_ERR(kc->kcompressd)) {
+		pr_warn("Failed to start kcompressd on node %d: %ld\n",
+			nid, PTR_ERR(kc->kcompressd));
+		kc->kcompressd = NULL;
+		kfifo_free(&kc->kcompress_fifo);
 	} else {
-		wake_up_process(kcompress_data[nid].kcompressd);
+		wake_up_process(kc->kcompressd);
 	}
 
 	return ret;
@@ -4429,13 +5159,12 @@ void kswapd_stop(int nid)
 
 	if (kswapd_threads > 1) {
 		kswapd_per_node_stop(nid);
-		return;
-	}
-
-	if (kswapd) {
+	} else if (kswapd) {
 		kthread_stop(kswapd);
 		pgdat->kswapd = NULL;
 	}
+
+	file_reclaim_stop(nid);
 
 	if (kcompress_data[nid].kcompressd) {
 		kthread_stop(kcompress_data[nid].kcompressd);
@@ -4451,6 +5180,15 @@ static int __init kswapd_init(void)
 	swap_setup();
 	for_each_node_state(nid, N_MEMORY)
  		kswapd_run(nid);
+	if (IS_ENABLED(CONFIG_MMU) && IS_ENABLED(CONFIG_PROC_FS) &&
+	    !proc_create_single("yudi_async_reclaim", 0444, NULL, file_reclaim_show))
+		pr_warn("Could not create /proc/yudi_async_reclaim\n");
+	if (IS_ENABLED(CONFIG_MMU) && IS_ENABLED(CONFIG_PROC_FS) &&
+	    !proc_create_single("yudi_async_slab", 0400, NULL, yudi_slab_show))
+		pr_warn("Could not create /proc/yudi_async_slab\n");
+	if (IS_ENABLED(CONFIG_MMU) && IS_ENABLED(CONFIG_PROC_FS) &&
+	    !proc_create_single("yudi_page_policy", 0444, NULL, yudi_policy_show))
+		pr_warn("Could not create /proc/yudi_page_policy\n");
 	return 0;
 }
 

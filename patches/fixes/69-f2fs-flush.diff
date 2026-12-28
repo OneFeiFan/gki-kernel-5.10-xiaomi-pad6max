@@ -1,0 +1,178 @@
+diff --git a/fs/f2fs/segment.c b/fs/f2fs/segment.c
+--- a/fs/f2fs/segment.c
++++ b/fs/f2fs/segment.c
+@@ -616,6 +616,25 @@
+ 	return ret;
+ }
+ 
++static void f2fs_complete_flush_batch(struct f2fs_sb_info *sbi,
++				      struct flush_cmd_control *fcc)
++{
++	struct llist_node *list = llist_del_all(&fcc->issue_list);
++	struct flush_cmd *cmd, *next;
++	int ret;
++
++	if (!list)
++		return;
++	list = llist_reverse_order(list);
++	cmd = llist_entry(list, struct flush_cmd, llnode);
++	ret = submit_flush_wait(sbi, cmd->ino);
++	atomic_inc(&fcc->issued_flush);
++	llist_for_each_entry_safe(cmd, next, list, llnode) {
++		cmd->ret = ret;
++		complete(&cmd->wait);
++	}
++}
++
+ static int issue_flush_thread(void *data)
+ {
+ 	struct f2fs_sb_info *sbi = data;
+@@ -625,25 +644,7 @@
+ 	if (kthread_should_stop())
+ 		return 0;
+ 
+-	if (!llist_empty(&fcc->issue_list)) {
+-		struct flush_cmd *cmd, *next;
+-		int ret;
+-
+-		fcc->dispatch_list = llist_del_all(&fcc->issue_list);
+-		fcc->dispatch_list = llist_reverse_order(fcc->dispatch_list);
+-
+-		cmd = llist_entry(fcc->dispatch_list, struct flush_cmd, llnode);
+-
+-		ret = submit_flush_wait(sbi, cmd->ino);
+-		atomic_inc(&fcc->issued_flush);
+-
+-		llist_for_each_entry_safe(cmd, next,
+-					  fcc->dispatch_list, llnode) {
+-			cmd->ret = ret;
+-			complete(&cmd->wait);
+-		}
+-		fcc->dispatch_list = NULL;
+-	}
++	f2fs_complete_flush_batch(sbi, fcc);
+ 
+ 	wait_event_interruptible(*q,
+ 		kthread_should_stop() || !llist_empty(&fcc->issue_list));
+@@ -691,33 +692,12 @@
+ 	if (waitqueue_active(&fcc->flush_wait_queue))
+ 		wake_up(&fcc->flush_wait_queue);
+ 
+-	if (fcc->f2fs_issue_flush) {
+-		wait_for_completion(&cmd.wait);
+-		atomic_dec(&fcc->queued_flush);
+-	} else {
+-		struct llist_node *list;
+-
+-		list = llist_del_all(&fcc->issue_list);
+-		if (!list) {
+-			wait_for_completion(&cmd.wait);
+-			atomic_dec(&fcc->queued_flush);
+-		} else {
+-			struct flush_cmd *tmp, *next;
+-
+-			ret = submit_flush_wait(sbi, ino);
+-
+-			llist_for_each_entry_safe(tmp, next, list, llnode) {
+-				if (tmp == &cmd) {
+-					cmd.ret = ret;
+-					atomic_dec(&fcc->queued_flush);
+-					continue;
+-				}
+-				tmp->ret = ret;
+-				complete(&tmp->wait);
+-			}
+-		}
+-	}
+-
++	if (!READ_ONCE(fcc->f2fs_issue_flush))
++		f2fs_complete_flush_batch(sbi, fcc);
++
++	/* This stack request may have been taken by another dispatcher. */
++	wait_for_completion(&cmd.wait);
++	atomic_dec(&fcc->queued_flush);
+ 	return cmd.ret;
+ }
+ 
+@@ -725,6 +705,8 @@
+ {
+ 	dev_t dev = sbi->sb->s_bdev->bd_dev;
+ 	struct flush_cmd_control *fcc;
++	struct task_struct *task;
++	bool allocated = false;
+ 	int err = 0;
+ 
+ 	if (SM_I(sbi)->fcc_info) {
+@@ -742,20 +724,23 @@
+ 	init_waitqueue_head(&fcc->flush_wait_queue);
+ 	init_llist_head(&fcc->issue_list);
+ 	SM_I(sbi)->fcc_info = fcc;
++	allocated = true;
+ 	if (!test_opt(sbi, FLUSH_MERGE))
+ 		return err;
+ 
+ init_thread:
+-	fcc->f2fs_issue_flush = kthread_run(issue_flush_thread, sbi,
++	task = kthread_run(issue_flush_thread, sbi,
+ 				"f2fs_flush-%u:%u", MAJOR(dev), MINOR(dev));
+-	if (IS_ERR(fcc->f2fs_issue_flush)) {
+-		err = PTR_ERR(fcc->f2fs_issue_flush);
+-		kfree(fcc);
+-		SM_I(sbi)->fcc_info = NULL;
+-		return err;
+-	}
+-
+-	return err;
++	if (IS_ERR(task)) {
++		/* A failed remount still needs the old synchronous flush path. */
++		if (allocated) {
++			kfree(fcc);
++			SM_I(sbi)->fcc_info = NULL;
++		}
++		return PTR_ERR(task);
++	}
++	WRITE_ONCE(fcc->f2fs_issue_flush, task);
++	return 0;
+ }
+ 
+ void f2fs_destroy_flush_cmd_control(struct f2fs_sb_info *sbi, bool free)
+@@ -765,8 +750,9 @@
+ 	if (fcc && fcc->f2fs_issue_flush) {
+ 		struct task_struct *flush_thread = fcc->f2fs_issue_flush;
+ 
+-		fcc->f2fs_issue_flush = NULL;
++		WRITE_ONCE(fcc->f2fs_issue_flush, NULL);
+ 		kthread_stop(flush_thread);
++		f2fs_complete_flush_batch(sbi, fcc);
+ 	}
+ 	if (free) {
+ 		kfree(fcc);
+diff --git a/fs/f2fs/super.c b/fs/f2fs/super.c
+--- a/fs/f2fs/super.c
++++ b/fs/f2fs/super.c
+@@ -2322,13 +2322,22 @@
+ 	 */
+ 	if ((*flags & SB_RDONLY) || !test_opt(sbi, FLUSH_MERGE)) {
+ 		clear_opt(sbi, FLUSH_MERGE);
+-		f2fs_destroy_flush_cmd_control(sbi, false);
+-		need_restart_flush = true;
++		if (!(*flags & SB_RDONLY) && !SM_I(sbi)->fcc_info) {
++			/* The initial read-only mount skipped the flush counters. */
++			err = f2fs_create_flush_cmd_control(sbi);
++			if (err)
++				goto restore_ckpt;
++		} else if (SM_I(sbi)->fcc_info &&
++			   SM_I(sbi)->fcc_info->f2fs_issue_flush) {
++			f2fs_destroy_flush_cmd_control(sbi, false);
++			need_restart_flush = true;
++		}
+ 	} else {
++		need_stop_flush = !SM_I(sbi)->fcc_info ||
++				  !SM_I(sbi)->fcc_info->f2fs_issue_flush;
+ 		err = f2fs_create_flush_cmd_control(sbi);
+ 		if (err)
+ 			goto restore_ckpt;
+-		need_stop_flush = true;
+ 	}
+ 
+ 	if (checkpoint_changed) {

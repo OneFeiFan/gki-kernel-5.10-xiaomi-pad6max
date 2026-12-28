@@ -325,8 +325,11 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 		if (dev->states_usage[i].disable)
 			continue;
 
-		if (idx < 0)
-			idx0 = i; /* first enabled state */
+		if (idx < 0) {
+			/* Use the first enabled state if none meets the latency limit. */
+			idx0 = i;
+			constraint_idx = i;
+		}
 
 		idx = i;
 
@@ -529,6 +532,7 @@ static int teo_enable_device(struct cpuidle_driver *drv,
 	struct teo_cpu *cpu_data = per_cpu_ptr(&teo_cpus, dev->cpu);
 
 	memset(cpu_data, 0, sizeof(*cpu_data));
+	dev->last_state_idx = -1;
 
 	return 0;
 }

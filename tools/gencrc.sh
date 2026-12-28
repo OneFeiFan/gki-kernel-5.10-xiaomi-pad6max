@@ -1,19 +1,17 @@
-#!/bin/bash
-# 用构建目录（O=out-p2）里记录的编译命令，对单个编译单元跑 cpp + genksyms。
-# 用法: gencrc.sh <tag> <tu 路径(不带 .o)> [源码树根目录]
-#   tag    输出文件前缀(/tmp/<tag>.{i,crc,types,err})
-#   tu     例如 kernel/module 或 kernel/cgroup/cgroup
-#   树根   可选；给出时把编译命令里的源码树路径替换成它（用于纯净 HEAD worktree）
-set -e
-
-OUT=${4:-/home/test/kernel-sources/out-p2/common}
-TMP=/home/test/kernel-sources/work/gencrc
+#!/usr/bin/env bash
+# Read an existing Kbuild command from a trusted local build.
+# gencrc.sh TAG TRANSLATION_UNIT [REPLACEMENT_TREE] [OUT_COMMON]
+set -eo pipefail
+[[ $# -ge 2 && $# -le 4 && $1 =~ ^[a-zA-Z0-9_-]+$ && $2 =~ ^[a-zA-Z0-9_/-]+$ && $2 != /* ]] ||
+  { echo "Usage: $0 TAG kernel/module [REPLACEMENT_TREE] [OUT_COMMON]" >&2; exit 2; }
+OUT=$(realpath -e "${4:-${OUT_DIR:-out}/common}")
+TMP=$(realpath -m "${GENCRC_DIR:-$OUT/../gencrc}")
 mkdir -p "$TMP"
-cd "$OUT"
-
 tag=$1
 tu=$2
-tree=$3
+tree=
+if [[ -n ${3:-} ]]; then tree=$(realpath -e "$3"); fi
+cd "$OUT"
 base=$(basename "$tu")
 dir=$(dirname "$tu")
 cmdfile="$dir/.$base.o.cmd"
@@ -25,17 +23,19 @@ fi
 
 cmd=$(head -1 "$cmdfile" | sed 's/^[^:]*:= //')
 
-CLANG=/home/test/kernel-sources/extracted/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin/clang
+CLANG=${CLANG:-$OUT/../../prebuilts-master/clang/host/linux-x86/clang-r416183b/bin/clang}
 if [ ! -x "$CLANG" ]; then
     CLANG=$(command -v clang) || { echo "NO_CLANG" >&2; exit 2; }
 fi
 cmd="${cmd/#clang /$CLANG }"
 
-# 把编译改成预处理 + 定义 __GENKSYMS__
-cmd=$(printf '%s' "$cmd" | sed "s#-c -o $tu\.o #-E -D__GENKSYMS__ #")
-
-if [ -n "$tree" ]; then
-    cmd=${cmd//\/home\/test\/kernel-sources\/vanilla-root\/common/$tree}
+# Refuse unknown command formats so the original object cannot be overwritten.
+needle="-c -o $tu.o "
+[[ $cmd == *"$needle"* ]] || { echo "Unsupported Kbuild command" >&2; exit 2; }
+cmd=${cmd/"$needle"/-E -D__GENKSYMS__ }
+if [[ -n "$tree" ]]; then
+    source_dir=$(realpath -e source)
+    cmd=${cmd//"$source_dir"/"$tree"}
 fi
 
 eval "$cmd" > "$TMP/$tag.i" 2> "$TMP/$tag.cpp.err" || {

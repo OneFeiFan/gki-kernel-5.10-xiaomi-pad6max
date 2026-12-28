@@ -9,7 +9,7 @@ Content-Transfer-Encoding: 8bit
 Enable zram writeback to a backing block device. Generic upstream
 feature; on Xiaomi devices PerfInit uses it to attach the ExtM backing
 device (/data/extm/extm_file via dm-linear) before setting the disk
-size, and xiaomi/0027 builds the ExtM writeback logic on top of it.
+size, and xiaomi/0047 builds the ExtM writeback logic on top of it.
 
 Origin: 本地配置
 Upstream-Status: Not-Applicable

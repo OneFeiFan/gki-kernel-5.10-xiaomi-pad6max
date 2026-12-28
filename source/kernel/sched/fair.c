@@ -5448,6 +5448,11 @@ static enum hrtimer_restart sched_cfs_period_timer(struct hrtimer *timer)
 			break;
 
 		idle = do_sched_cfs_period_timer(cfs_b, overrun, flags);
+		/* Distribution drops the lock. Never scale RUNTIME_INF. */
+		if (cfs_b->quota == RUNTIME_INF) {
+			idle = 1;
+			break;
+		}
 
 		if (++count > 3) {
 			u64 new, old = ktime_to_ns(cfs_b->period);
@@ -5522,7 +5527,7 @@ void start_cfs_bandwidth(struct cfs_bandwidth_state *cfs_b)
 static void destroy_cfs_bandwidth(struct cfs_bandwidth_state *cfs_b)
 {
 	/* init_cfs_bandwidth() was not called */
-	if (!cfs_b->throttled_cfs_rq.next)
+	if (!cfs_b || !cfs_b->throttled_cfs_rq.next)
 		return;
 
 	hrtimer_cancel(&cfs_b->period_timer);

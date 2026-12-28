@@ -1,0 +1,331 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -36,6 +36,8 @@
+ #include <linux/rmap.h>
+ #include <linux/topology.h>
+ #include <linux/cpu.h>
++#include <linux/cpufreq.h>
++#include <uapi/linux/sched/types.h>
+ #include <linux/cpuset.h>
+ #include <linux/compaction.h>
+ #include <linux/notifier.h>
+@@ -1136,6 +1138,27 @@
+ 	return 0;
+ }
+ 
++/* The shared workqueue always runs with its own scheduling attributes. */
++static bool async_dedicated;
++static bool async_avoid_high;
++static bool async_fifo;
++module_param_named(async_dedicated, async_dedicated, bool, 0600);
++module_param_named(async_avoid_high, async_avoid_high, bool, 0600);
++module_param_named(async_fifo, async_fifo, bool, 0600);
++MODULE_PARM_DESC(async_dedicated, "Use a dedicated file retry thread per node");
++MODULE_PARM_DESC(async_avoid_high, "Exclude peak frequency CPUs during dedicated work");
++MODULE_PARM_DESC(async_fifo, "Allow occasional small dedicated batches at FIFO 1");
++
++struct file_reclaim_stats {
++	u64 dedicated_runs;
++	u64 affinity_runs;
++	u64 affinity_skips;
++	u64 fifo_runs;
++	u64 fifo_skips;
++	u64 restore_errors;
++	u64 fallbacks;
++};
++
+ /*
+  * Only shrink_inactive_list transfers isolated file pages. No state lives
+  * in page->flags, vendor slots or the public rmap interfaces. Each worker
+@@ -1151,6 +1174,11 @@
+ 
+ struct file_reclaim_queue {
+ 	struct workqueue_struct *wq;
++	struct kthread_worker *thread;
++	struct kthread_work job;
++	struct file_reclaim_stats stats;
++	unsigned long next_fifo;
++	bool thread_failed;
+ 	struct work_struct work;
+ 	struct list_head pages;
+ 	pg_data_t *pgdat;
+@@ -1219,6 +1247,23 @@
+ }
+ 
+ /*
++ * Only the first submission to an idle queue, or the finishing consumer,
++ * can schedule a batch. Never let both executors detach the same list.
++ */
++static void file_reclaim_kick(struct file_reclaim_queue *q)
++{
++	lockdep_assert_held(&file_reclaim_lock);
++	if (READ_ONCE(async_dedicated)) {
++		if (q->thread && !q->thread_failed) {
++			kthread_queue_work(q->thread, &q->job);
++			return;
++		}
++		q->stats.fallbacks++;
++	}
++	queue_work(q->wq, &q->work);
++}
++
++/*
+  * The caller passes the isolation reference and must not touch a page
+  * after a successful transfer, even before shrink_page_list returns.
+  */
+@@ -1235,11 +1280,8 @@
+ 		list_add_tail(&page->lru, &q->pages);
+ 		q->pending += nr;
+ 		q->peak = max(q->peak, q->pending + q->busy);
+-		/*
+-		 * Pending work covers the addition. Running work can be
+-		 * queued again after it has detached its private batch.
+-		 */
+-		queue_work(q->wq, &q->work);
++		if (!q->busy && q->pending == nr)
++			file_reclaim_kick(q);
+ 		accepted = true;
+ 	} else {
+ 		q->rejected += nr;
+@@ -1893,10 +1935,94 @@
+ 	return nr_reclaimed;
+ }
+ 
+-static void file_reclaim_work(struct work_struct *work)
+-{
+-	struct file_reclaim_queue *q =
+-		container_of(work, struct file_reclaim_queue, work);
++struct file_reclaim_sched {
++	cpumask_t saved;
++	bool dedicated;
++	bool affinity;
++	bool fifo;
++	bool want_affinity;
++	bool want_fifo;
++	bool failed;
++};
++
++/*
++ * Compare hardware maxima rather than transient policy limits. Exclude
++ * all tied peaks. Missing data or a uniform cluster leaves affinity alone.
++ */
++static bool file_reclaim_affinity(cpumask_t *saved)
++{
++	cpumask_t lower;
++	unsigned int peak = 0;
++	int cpu;
++
++	cpumask_copy(saved, current->cpus_ptr);
++	cpuset_cpus_allowed(current, &lower);
++	cpumask_and(&lower, &lower, saved);
++	cpumask_and(&lower, &lower, cpu_active_mask);
++	for_each_cpu(cpu, &lower) {
++		unsigned int freq = cpufreq_get_hw_max_freq(cpu);
++
++		if (!freq)
++			return false;
++		peak = max(peak, freq);
++	}
++	for_each_cpu(cpu, &lower) {
++		unsigned int freq = cpufreq_get_hw_max_freq(cpu);
++
++		if (!freq || freq > peak)
++			return false;
++		if (freq == peak)
++			cpumask_clear_cpu(cpu, &lower);
++	}
++	return !cpumask_empty(&lower) && !set_cpus_allowed_ptr(current, &lower);
++}
++
++static void file_reclaim_enter(struct file_reclaim_queue *q,
++			       struct file_reclaim_sched *state, unsigned long nr)
++{
++	struct sched_param param = { .sched_priority = 1 };
++
++	if (!READ_ONCE(async_dedicated))
++		return;
++	state->dedicated = true;
++	state->want_affinity = READ_ONCE(async_avoid_high);
++	if (state->want_affinity)
++		state->affinity = file_reclaim_affinity(&state->saved);
++
++	/* Limit FIFO requests by batch size and cooldown. */
++	state->want_fifo = READ_ONCE(async_fifo);
++	if (state->want_fifo && nr <= SWAP_CLUSTER_MAX &&
++	    time_after_eq(jiffies, q->next_fifo) &&
++	    current->policy == SCHED_NORMAL &&
++	    !sched_setscheduler_nocheck(current, SCHED_FIFO, &param)) {
++		state->fifo = true;
++		q->next_fifo = jiffies + msecs_to_jiffies(100);
++	}
++}
++
++static void file_reclaim_leave(struct file_reclaim_sched *state)
++{
++	if (state->fifo) {
++		struct sched_param param = { .sched_priority = 0 };
++
++		if (sched_setscheduler_nocheck(current, SCHED_NORMAL, &param)) {
++			sched_set_normal(current, 0);
++			state->failed = true;
++		}
++	}
++	if (state->affinity) {
++		cpumask_t allowed;
++
++		cpuset_cpus_allowed(current, &allowed);
++		cpumask_and(&allowed, &allowed, &state->saved);
++		if (cpumask_empty(&allowed) || set_cpus_allowed_ptr(current, &allowed))
++			state->failed = true;
++	}
++}
++
++static void file_reclaim_batch(struct file_reclaim_queue *q, bool dedicated)
++{
++	struct file_reclaim_sched state = {};
+ 	struct scan_control sc = {
+ 		.gfp_mask = GFP_KERNEL,
+ 		.priority = DEF_PRIORITY,
+@@ -1918,12 +2044,14 @@
+ 	running = q->wq && file_reclaim_enabled();
+ 	spin_unlock(&file_reclaim_lock);
+ 
+-	/* Submissions before the splice can queue an extra empty run. */
++	/* Shutdown can find the queue already drained. */
+ 	if (!nr)
+ 		return;
+ 
+ 	/* A stopped queue returns ownership to the LRU without starting IO. */
+ 	if (running) {
++		if (dedicated)
++			file_reclaim_enter(q, &state, nr);
+ 		fs_reclaim_acquire(sc.gfp_mask);
+ 		noreclaim = memalloc_noreclaim_save();
+ 		set_task_reclaim_state(current, &sc.reclaim_state);
+@@ -1932,6 +2060,8 @@
+ 		set_task_reclaim_state(current, NULL);
+ 		memalloc_noreclaim_restore(noreclaim);
+ 		fs_reclaim_release(sc.gfp_mask);
++		if (dedicated)
++			file_reclaim_leave(&state);
+ 	}
+ 
+ 	while (!list_empty(&pages)) {
+@@ -1946,13 +2076,37 @@
+ 	q->busy = 0;
+ 	q->handled += nr;
+ 	q->reclaimed += reclaimed;
++	if (state.dedicated) {
++		q->stats.dedicated_runs++;
++		q->stats.affinity_runs += state.affinity;
++		q->stats.affinity_skips += state.want_affinity && !state.affinity;
++		q->stats.fifo_runs += state.fifo;
++		q->stats.fifo_skips += state.want_fifo && !state.fifo;
++		if (state.failed) {
++			q->stats.restore_errors++;
++			q->thread_failed = true;
++		}
++	}
++	if (q->pending && q->wq)
++		file_reclaim_kick(q);
+ 	spin_unlock(&file_reclaim_lock);
++}
++
++static void file_reclaim_work(struct work_struct *work)
++{
++	file_reclaim_batch(container_of(work, struct file_reclaim_queue, work), false);
++}
++
++static void file_reclaim_job(struct kthread_work *job)
++{
++	file_reclaim_batch(container_of(job, struct file_reclaim_queue, job), true);
+ }
+ 
+ static void file_reclaim_start(pg_data_t *pgdat)
+ {
+ 	struct file_reclaim_queue *q = &file_queues[pgdat->node_id];
+ 	struct workqueue_struct *wq;
++	struct kthread_worker *thread;
+ 
+ 	if (!IS_ENABLED(CONFIG_MMU))
+ 		return;
+@@ -1963,9 +2117,17 @@
+ 		return;
+ 	}
+ 
++	/* Do not allocate the alternate executor under memory pressure. */
++	thread = kthread_create_worker(0, "yudi_reclaim/%d", pgdat->node_id);
++	if (IS_ERR(thread))
++		thread = NULL;
++	kthread_init_work(&q->job, file_reclaim_job);
+ 	INIT_WORK(&q->work, file_reclaim_work);
+ 	INIT_LIST_HEAD(&q->pages);
+ 	spin_lock(&file_reclaim_lock);
++	q->thread = thread;
++	q->thread_failed = false;
++	q->next_fifo = jiffies;
+ 	q->pgdat = pgdat;
+ 	WRITE_ONCE(q->wq, wq);
+ 	spin_unlock(&file_reclaim_lock);
+@@ -1975,15 +2137,23 @@
+ {
+ 	struct file_reclaim_queue *q = &file_queues[nid];
+ 	struct workqueue_struct *wq;
++	struct kthread_worker *thread;
+ 
+ 	spin_lock(&file_reclaim_lock);
+ 	wq = q->wq;
++	thread = q->thread;
++	q->thread = NULL;
+ 	WRITE_ONCE(q->wq, NULL);
+ 	spin_unlock(&file_reclaim_lock);
+ 
+ 	/* No new submission can race destruction. Drain instead of cancel. */
+ 	if (wq)
+ 		destroy_workqueue(wq);
++	if (thread)
++		kthread_destroy_worker(thread);
++	/* A busy consumer cannot resubmit arrivals once wq is NULL. */
++	if (wq)
++		file_reclaim_batch(q, false);
+ }
+ 
+ static int __maybe_unused file_reclaim_show(struct seq_file *m, void *unused)
+@@ -1992,13 +2162,19 @@
+ 
+ 	seq_printf(m, "enabled %u\nprovider_allowed %u\n",
+ 		   READ_ONCE(async_reclaim), file_reclaim_enabled());
++	seq_printf(m, "dedicated %u\navoid_high %u\nfifo %u\n",
++		   READ_ONCE(async_dedicated), READ_ONCE(async_avoid_high),
++		   READ_ONCE(async_fifo));
+ 	for_each_node(nid) {
+ 		struct file_reclaim_queue *q = &file_queues[nid];
+ 		unsigned long pending, busy, peak;
+ 		u64 handled, reclaimed, rejected;
+-		bool online;
++		struct file_reclaim_stats stats;
++		bool online, thread_ready;
+ 
+ 		spin_lock(&file_reclaim_lock);
++		stats = q->stats;
++		thread_ready = q->thread && !q->thread_failed;
+ 		online = !!q->wq;
+ 		pending = q->pending;
+ 		busy = q->busy;
+@@ -2010,8 +2186,14 @@
+ 
+ 		seq_printf(m, "node %d online %u limit %lu pending %lu busy %lu peak %lu",
+ 			   nid, online, FILE_RECLAIM_LIMIT, pending, busy, peak);
+-		seq_printf(m, " handled %llu reclaimed %llu rejected %llu\n",
++		seq_printf(m, " handled %llu reclaimed %llu rejected %llu",
+ 			   handled, reclaimed, rejected);
++		seq_printf(m, " thread_ready %u dedicated_runs %llu affinity_runs %llu",
++			   thread_ready, stats.dedicated_runs, stats.affinity_runs);
++		seq_printf(m, " affinity_skips %llu fifo_runs %llu fifo_skips %llu",
++			   stats.affinity_skips, stats.fifo_runs, stats.fifo_skips);
++		seq_printf(m, " restore_errors %llu fallbacks %llu\n",
++			   stats.restore_errors, stats.fallbacks);
+ 	}
+ 	return 0;
+ }

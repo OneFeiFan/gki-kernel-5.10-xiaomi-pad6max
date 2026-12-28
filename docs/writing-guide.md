@@ -112,7 +112,7 @@ Tested-On: 通过了哪些检查
 
 | 改动 | 需要同步的文档 |
 | --- | --- |
-| 新增或删除补丁 | `patches/series`、`patches/series.xiaomi`、`patches/README.md` 的列表和依赖表、`source/`；有用户可见的变化时更新 `docs/features.md` |
+| 新增或删除补丁 | `patches/series`、`patches/series.xiaomi`、`patches/series.json`、`patches/README.md` 的列表和依赖表、`source/`；有用户可见的变化时更新 `docs/features.md` |
 | 改变默认值或开关 | `docs/features.md` 的速查表和对应章节；模块仓库的 README |
 | 发现新问题或修好旧问题 | `docs/known-issues.md` |
 | 构建或发布新版本 | `CHANGELOG.md`；发布到 Releases 时附上 CHANGELOG 对应的段落 |

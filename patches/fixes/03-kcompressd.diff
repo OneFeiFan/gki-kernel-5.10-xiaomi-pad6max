@@ -1,0 +1,205 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4363,40 +4363,43 @@
+ int kswapd_run(int nid)
+ {
+ 	pg_data_t *pgdat = NODE_DATA(nid);
++	struct kcompress_t *kc = &kcompress_data[nid];
+ 	int ret = 0;
+ 
+ 	if (pgdat->kswapd)
+ 		return 0;
+ 
+-	if (kswapd_threads > 1)
+-		return kswapd_per_node_run(nid);
+-
+-	pgdat->kswapd = kthread_run(kswapd, pgdat, "kswapd%d", nid);
+-	if (IS_ERR(pgdat->kswapd)) {
+-		/* failure at boot is fatal */
+-		BUG_ON(system_state < SYSTEM_RUNNING);
+-		pr_err("Failed to start kswapd on node %d\n", nid);
+-		ret = PTR_ERR(pgdat->kswapd);
+-		pgdat->kswapd = NULL;
+-	}
+-
+-	ret = kfifo_alloc(&kcompress_data[nid].kcompress_fifo,
+-			KCOMPRESS_FIFO_SIZE * sizeof(struct page *),
+-			GFP_KERNEL);
+-	if (ret) {
+-		pr_err("%s: fail to kfifo_alloc\n", __func__);
++	if (kswapd_threads > 1) {
++		ret = kswapd_per_node_run(nid);
++		if (!pgdat->kswapd)
++			return ret;
++	} else {
++		pgdat->kswapd = kthread_run(kswapd, pgdat, "kswapd%d", nid);
++		if (IS_ERR(pgdat->kswapd)) {
++			BUG_ON(system_state < SYSTEM_RUNNING);
++			pr_err("Failed to start kswapd on node %d\n", nid);
++			ret = PTR_ERR(pgdat->kswapd);
++			pgdat->kswapd = NULL;
++			return ret;
++		}
++	}
++
++	/* Compression is optional. Keep the original kswapd result. */
++	if (kfifo_alloc(&kc->kcompress_fifo,
++			KCOMPRESS_FIFO_SIZE * sizeof(struct page *), GFP_KERNEL)) {
++		pr_warn("No kcompressd FIFO on node %d, using synchronous swap\n", nid);
+ 		return ret;
+ 	}
+ 
+-	kcompress_data[nid].kcompressd = kthread_create_on_node(kcompressd, pgdat, nid,
+-			"kcompressd%d", nid);
+-	if (IS_ERR(kcompress_data[nid].kcompressd)) {
+-		pr_err("Failed to start kcompressd on node %d，ret=%ld\n",
+-				nid, PTR_ERR(kcompress_data[nid].kcompressd));
+-		kcompress_data[nid].kcompressd = NULL;
+-		kfifo_free(&kcompress_data[nid].kcompress_fifo);
++	kc->kcompressd = kthread_create_on_node(kcompressd, pgdat, nid,
++					       "kcompressd%d", nid);
++	if (IS_ERR(kc->kcompressd)) {
++		pr_warn("Failed to start kcompressd on node %d: %ld\n",
++			nid, PTR_ERR(kc->kcompressd));
++		kc->kcompressd = NULL;
++		kfifo_free(&kc->kcompress_fifo);
+ 	} else {
+-		wake_up_process(kcompress_data[nid].kcompressd);
++		wake_up_process(kc->kcompressd);
+ 	}
+ 
+ 	return ret;
+@@ -4413,10 +4416,7 @@
+ 
+ 	if (kswapd_threads > 1) {
+ 		kswapd_per_node_stop(nid);
+-		return;
+-	}
+-
+-	if (kswapd) {
++	} else if (kswapd) {
+ 		kthread_stop(kswapd);
+ 		pgdat->kswapd = NULL;
+ 	}
+diff --git a/include/linux/kcompressd.h b/include/linux/kcompressd.h
+index f72aca07c..9c03bf57c 100644
+--- a/include/linux/kcompressd.h
++++ b/include/linux/kcompressd.h
+@@ -5,6 +5,7 @@
+ #include <linux/nodemask.h>
+ #include <linux/wait.h>
+ #include <linux/kfifo.h>
++#include <linux/spinlock.h>
+ #include <linux/sched.h>
+ 
+ #define KCOMPRESS_FIFO_SIZE 256
+@@ -17,6 +18,8 @@ struct kcompress_t {
+ 	wait_queue_head_t kcompressd_wait;
+ 	struct task_struct *kcompressd;
+ 	struct kfifo kcompress_fifo;
++	spinlock_t producer_lock;
++	bool accepting;
+ };
+ 
+ extern struct kcompress_t kcompress_data[MAX_NUMNODES];
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 35345fbdc..12fd5e69a 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -7212,6 +7212,7 @@ static void __meminit pgdat_init_internals(struct pglist_data *pgdat)
+ 	pgdat_init_kcompactd(pgdat);
+ 
+ 	init_waitqueue_head(&pgdat->kswapd_wait);
++	spin_lock_init(&kcompress_data[pgdat->node_id].producer_lock);
+ 	init_waitqueue_head(&kcompress_data[pgdat->node_id].kcompressd_wait);
+ 	init_waitqueue_head(&pgdat->pfmemalloc_wait);
+ 
+diff --git a/mm/page_io.c b/mm/page_io.c
+index 6957c4755..dda59295b 100644
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -195,28 +195,21 @@ int generic_swapfile_activate(struct swap_info_struct *sis,
+ 
+ static bool swap_sched_async_compress(struct page *page)
+ {
+-	struct swap_info_struct *sis;
+-	int node_id = numa_node_id();
++	struct kcompress_t *kc = &kcompress_data[numa_node_id()];
++	bool queued = false;
+ 
+-	if (unlikely(!kcompress_data[node_id].kcompressd))
++	if (!current_is_kswapd() || !PageAnon(page) ||
++	    !data_race(page_swap_info(page)->flags & SWP_SYNCHRONOUS_IO))
+ 		return false;
+ 
+-	if (!current_is_kswapd())
+-		return false;
+-
+-	if (!PageAnon(page))
+-		return false;
+-
+-	sis = page_swap_info(page);
+-	if (data_race(sis->flags & SWP_SYNCHRONOUS_IO)) {
+-		if (kfifo_avail(&kcompress_data[node_id].kcompress_fifo) >= sizeof(page) &&
+-			kfifo_in(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page))) {
+-			wake_up_interruptible(&kcompress_data[node_id].kcompressd_wait);
+-			return true;
+-		}
+-	}
+-
+-	return false;
++	/* Multiple kswapd producers share a single consumer per node. */
++	spin_lock(&kc->producer_lock);
++	if (kc->accepting && kfifo_avail(&kc->kcompress_fifo) >= sizeof(page))
++		queued = kfifo_in(&kc->kcompress_fifo, &page, sizeof(page)) == sizeof(page);
++	spin_unlock(&kc->producer_lock);
++	if (queued)
++		wake_up_interruptible(&kc->kcompressd_wait);
++	return queued;
+ }
+ 
+ /*
+@@ -264,7 +257,7 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
+ int kcompressd(void *p)
+ {
+ 	pg_data_t *pgdat = (pg_data_t *)p;
+-	int node_id = pgdat->node_id;
++	struct kcompress_t *kc = &kcompress_data[pgdat->node_id];
+ 	struct page *page;
+ 	struct writeback_control wbc = {
+ 		.sync_mode = WB_SYNC_NONE,
+@@ -288,15 +281,25 @@ int kcompressd(void *p)
+ 	 */
+ 	current->flags |= PF_MEMALLOC | PF_KSWAPD;
+ 
+-	while (!kthread_should_stop()) {
+-		wait_event_interruptible(kcompress_data[node_id].kcompressd_wait,
+-				!kfifo_is_empty(&kcompress_data[node_id].kcompress_fifo));
+-
+-		while (!kfifo_is_empty(&kcompress_data[node_id].kcompress_fifo)) {
+-			if (kfifo_out(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page))) {
+-				__swap_writepage(page, &wbc, end_swap_bio_write);
+-			}
++	/* Do not transfer ownership until this thread can drain the FIFO. */
++	spin_lock(&kc->producer_lock);
++	kc->accepting = true;
++	spin_unlock(&kc->producer_lock);
++	for (;;) {
++		bool stopping;
++
++		wait_event_interruptible(kc->kcompressd_wait,
++				kthread_should_stop() || !kfifo_is_empty(&kc->kcompress_fifo));
++		stopping = kthread_should_stop();
++		if (stopping) {
++			spin_lock(&kc->producer_lock);
++			kc->accepting = false;
++			spin_unlock(&kc->producer_lock);
+ 		}
++		while (kfifo_out(&kc->kcompress_fifo, &page, sizeof(page)) == sizeof(page))
++			__swap_writepage(page, &wbc, end_swap_bio_write);
++		if (stopping)
++			break;
+ 	}
+ 	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
+ 

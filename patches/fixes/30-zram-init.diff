@@ -1,0 +1,31 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -530,6 +530,7 @@
+ 	zram->disk->fops = &zram_devops;
+ 	kvfree(zram->bitmap);
+ 	zram->bitmap = NULL;
++	zram->nr_pages = 0;
+ }
+ 
+ static ssize_t backing_dev_show(struct device *dev,
+@@ -2605,6 +2606,8 @@
+ 	zram->limit_pages = 0;
+ 
+ 	if (!init_done(zram)) {
++		/* A backing device may be configured before disksize. */
++		reset_bdev(zram);
+ 		up_write(&zram->init_lock);
+ 		return;
+ 	}
+@@ -2919,9 +2922,8 @@
+ 		blk_queue_max_write_zeroes_sectors(zram->disk->queue, UINT_MAX);
+ 
+ 	blk_queue_flag_set(QUEUE_FLAG_STABLE_WRITES, zram->disk->queue);
++	strscpy(zram->compressor, default_compressor, sizeof(zram->compressor));
+ 	device_add_disk(NULL, zram->disk, zram_disk_attr_groups);
+-
+-	strlcpy(zram->compressor, default_compressor, sizeof(zram->compressor));
+ 
+ 	zram_debugfs_register(zram);
+ 	pr_info("Added device: %s\n", zram->disk->disk_name);

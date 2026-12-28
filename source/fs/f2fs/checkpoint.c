@@ -1814,15 +1814,11 @@ repeat:
 static void flush_remained_ckpt_reqs(struct f2fs_sb_info *sbi,
 		struct ckpt_req *wait_req)
 {
-	struct ckpt_req_control *cprc = &sbi->cprc_info;
+	__checkpoint_and_complete_reqs(sbi);
 
-	if (!llist_empty(&cprc->issue_list)) {
-		__checkpoint_and_complete_reqs(sbi);
-	} else {
-		/* already dispatched by issue_checkpoint_thread */
-		if (wait_req)
-			wait_for_completion(&wait_req->wait);
-	}
+	/* A different dispatcher may own this caller's stack request. */
+	if (wait_req)
+		wait_for_completion(&wait_req->wait);
 }
 
 static void init_ckpt_req(struct ckpt_req *req)
@@ -1850,13 +1846,13 @@ int f2fs_issue_checkpoint(struct f2fs_sb_info *sbi)
 		return ret;
 	}
 
-	if (!cprc->f2fs_issue_ckpt)
+	if (!READ_ONCE(cprc->f2fs_issue_ckpt))
 		return __write_checkpoint_sync(sbi);
 
 	init_ckpt_req(&req);
 
-	llist_add(&req.llnode, &cprc->issue_list);
 	atomic_inc(&cprc->queued_ckpt);
+	llist_add(&req.llnode, &cprc->issue_list);
 
 	/*
 	 * update issue_list before we wake up issue_checkpoint thread,
@@ -1868,7 +1864,7 @@ int f2fs_issue_checkpoint(struct f2fs_sb_info *sbi)
 	if (waitqueue_active(&cprc->ckpt_wait_queue))
 		wake_up(&cprc->ckpt_wait_queue);
 
-	if (cprc->f2fs_issue_ckpt)
+	if (READ_ONCE(cprc->f2fs_issue_ckpt))
 		wait_for_completion(&req.wait);
 	else
 		flush_remained_ckpt_reqs(sbi, &req);
@@ -1880,18 +1876,18 @@ int f2fs_start_ckpt_thread(struct f2fs_sb_info *sbi)
 {
 	dev_t dev = sbi->sb->s_bdev->bd_dev;
 	struct ckpt_req_control *cprc = &sbi->cprc_info;
+	struct task_struct *task;
 
 	if (cprc->f2fs_issue_ckpt)
 		return 0;
 
-	cprc->f2fs_issue_ckpt = kthread_run(issue_checkpoint_thread, sbi,
+	task = kthread_run(issue_checkpoint_thread, sbi,
 			"f2fs_ckpt-%u:%u", MAJOR(dev), MINOR(dev));
-	if (IS_ERR(cprc->f2fs_issue_ckpt)) {
-		cprc->f2fs_issue_ckpt = NULL;
-		return -ENOMEM;
-	}
+	if (IS_ERR(task))
+		return PTR_ERR(task);
 
-	set_task_ioprio(cprc->f2fs_issue_ckpt, cprc->ckpt_thread_ioprio);
+	set_task_ioprio(task, cprc->ckpt_thread_ioprio);
+	WRITE_ONCE(cprc->f2fs_issue_ckpt, task);
 
 	return 0;
 }
@@ -1905,7 +1901,7 @@ void f2fs_stop_ckpt_thread(struct f2fs_sb_info *sbi)
 		return;
 
 	ckpt_task = cprc->f2fs_issue_ckpt;
-	cprc->f2fs_issue_ckpt = NULL;
+	WRITE_ONCE(cprc->f2fs_issue_ckpt, NULL);
 	kthread_stop(ckpt_task);
 
 	f2fs_flush_ckpt_thread(sbi);

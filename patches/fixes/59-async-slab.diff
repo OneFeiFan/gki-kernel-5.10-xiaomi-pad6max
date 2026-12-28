@@ -1,0 +1,151 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -3481,6 +3481,116 @@
+ 	return inactive_lru_pages > pages_for_compaction;
+ }
+ 
++/*
++ * Share the node's existing reclaim workqueue and its hot-remove drain.
++ * Never hand off a non-root css or retain the caller's scan_control.
++ */
++struct yudi_slab_work {
++	struct work_struct work;
++	struct mem_cgroup *root;
++	unsigned long next;
++	gfp_t mask;
++	int nid;
++	int priority;
++	bool busy;
++	u64 queued;
++	u64 completed;
++	u64 pages;
++	u64 pressure;
++	u64 occupied;
++	u64 limited;
++	u64 vendor;
++};
++
++static struct yudi_slab_work slab_jobs[MAX_NUMNODES];
++static bool async_slab;
++module_param_named(async_slab, async_slab, bool, 0600);
++MODULE_PARM_DESC(async_slab, "Defer occasional global kswapd shrinker passes");
++
++static void yudi_slab_worker(struct work_struct *work)
++{
++	struct yudi_slab_work *job = container_of(work, struct yudi_slab_work, work);
++	struct reclaim_state state = {};
++	unsigned int noreclaim;
++
++	/* An accepted pass must run even on disable or node shutdown. */
++	fs_reclaim_acquire(job->mask);
++	noreclaim = memalloc_noreclaim_save();
++	set_task_reclaim_state(current, &state);
++	shrink_slab(job->mask, job->nid, job->root, job->priority);
++	set_task_reclaim_state(current, NULL);
++	memalloc_noreclaim_restore(noreclaim);
++	fs_reclaim_release(job->mask);
++
++	/* shrink_slab() reports objects or a contention sentinel, not pages. */
++	spin_lock(&file_reclaim_lock);
++	job->pages += state.reclaimed_slab;
++	job->completed++;
++	job->busy = false;
++	spin_unlock(&file_reclaim_lock);
++}
++
++static bool yudi_defer_slab(pg_data_t *pgdat, struct scan_control *sc,
++			    struct mem_cgroup *memcg)
++{
++	struct file_reclaim_queue *q = &file_queues[pgdat->node_id];
++	struct yudi_slab_work *job = &slab_jobs[pgdat->node_id];
++	const gfp_t mask = __GFP_FS | __GFP_IO;
++	bool accepted = false;
++
++	/* Other threads can borrow PF_KSWAPD. Only the primary may submit. */
++	if (!READ_ONCE(async_slab) || current != READ_ONCE(pgdat->kswapd) ||
++	    cgroup_reclaim(sc) || (memcg && !mem_cgroup_is_root(memcg)))
++		return false;
++
++	spin_lock(&file_reclaim_lock);
++	if (trace_android_vh_shrink_slab_bypass_enabled()) {
++		job->vendor++;
++	} else if (sc->order || sc->priority < DEF_PRIORITY - 2 ||
++		   !sc->may_writepage || !sc->may_swap || sc->hibernation_mode ||
++		   (sc->gfp_mask & mask) != mask || READ_ONCE(pgdat->kswapd_failures) ||
++		   sc->nr_reclaimed < SWAP_CLUSTER_MAX) {
++		job->pressure++;
++	} else if (!q->wq || q->pending || q->busy || job->busy) {
++		job->occupied++;
++	} else if (time_before(jiffies, job->next)) {
++		job->limited++;
++	} else {
++		job->root = memcg;
++		job->mask = sc->gfp_mask;
++		job->priority = sc->priority;
++		job->nid = pgdat->node_id;
++		accepted = queue_work(q->wq, &job->work);
++		if (accepted) {
++			job->busy = true;
++			job->queued++;
++			job->next = jiffies + HZ;
++		} else {
++			job->occupied++;
++		}
++	}
++	spin_unlock(&file_reclaim_lock);
++	return accepted;
++}
++
++static int __maybe_unused yudi_slab_show(struct seq_file *m, void *unused)
++{
++	int nid;
++
++	seq_printf(m, "enabled %u vendor_hooks %u\n", READ_ONCE(async_slab),
++		   trace_android_vh_shrink_slab_bypass_enabled());
++	for_each_node_state(nid, N_MEMORY) {
++		struct yudi_slab_work *job = &slab_jobs[nid];
++
++		spin_lock(&file_reclaim_lock);
++		seq_printf(m, "node %d busy %u queued %llu completed %llu pages %llu pressure %llu occupied %llu limited %llu vendor %llu\n",
++			   nid, job->busy, job->queued, job->completed, job->pages,
++			   job->pressure, job->occupied, job->limited, job->vendor);
++		spin_unlock(&file_reclaim_lock);
++	}
++	return 0;
++}
++
+ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+ {
+ 	struct mem_cgroup *target_memcg = sc->target_mem_cgroup;
+@@ -3532,8 +3642,9 @@
+ 
+ 		shrink_lruvec(lruvec, sc);
+ 
+-		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+-			    sc->priority);
++		if (!yudi_defer_slab(pgdat, sc, memcg))
++			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
++				    sc->priority);
+ 
+ 		/* Record the group's reclaim efficiency */
+ 		vmpressure(sc->gfp_mask, memcg, false,
+@@ -4984,6 +5095,8 @@
+ 		}
+ 	}
+ 
++	INIT_WORK(&slab_jobs[nid].work, yudi_slab_worker);
++	slab_jobs[nid].next = jiffies;
+ 	file_reclaim_start(pgdat);
+ 
+ 	/* The !SWAP stub exits immediately and cannot drain a FIFO. */
+@@ -5046,6 +5159,9 @@
+ 	if (IS_ENABLED(CONFIG_MMU) && IS_ENABLED(CONFIG_PROC_FS) &&
+ 	    !proc_create_single("yudi_async_reclaim", 0444, NULL, file_reclaim_show))
+ 		pr_warn("Could not create /proc/yudi_async_reclaim\n");
++	if (IS_ENABLED(CONFIG_MMU) && IS_ENABLED(CONFIG_PROC_FS) &&
++	    !proc_create_single("yudi_async_slab", 0400, NULL, yudi_slab_show))
++		pr_warn("Could not create /proc/yudi_async_slab\n");
+ 	if (IS_ENABLED(CONFIG_MMU) && IS_ENABLED(CONFIG_PROC_FS) &&
+ 	    !proc_create_single("yudi_page_policy", 0444, NULL, yudi_policy_show))
+ 		pr_warn("Could not create /proc/yudi_page_policy\n");

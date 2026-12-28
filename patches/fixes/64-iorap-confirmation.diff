@@ -1,0 +1,160 @@
+diff --git a/mm/yudi_iorap.c b/mm/yudi_iorap.c
+--- a/mm/yudi_iorap.c
++++ b/mm/yudi_iorap.c
+@@ -69,15 +69,18 @@
+ 
+ static DEFINE_SPINLOCK(launch_lock);
+ static struct launch_profile profiles[8];
++static struct launch_profile trials[ARRAY_SIZE(profiles)];
+ static struct launch_profile learning;
+ static u32 extra_tid[2];
+ static unsigned int learned;
+ static unsigned int victim;
++static unsigned int trial_victim;
+ static bool enabled;
+ static bool ready;
+ static struct {
+ 	u64 starts;
+ 	u64 pages;
++	u64 staged;
+ 	u64 saved;
+ 	u64 cleared;
+ 	u64 expired;
+@@ -91,14 +94,72 @@
+ 	return a->uid == b->uid && !strcmp(a->package, b->package);
+ }
+ 
+-static struct launch_profile *lookup_app(const struct launch_key *key)
++static struct launch_profile *lookup_app(struct launch_profile *table,
++					 const struct launch_key *key)
+ {
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(profiles); i++)
+-		if (same_app(&profiles[i].key, key))
+-			return &profiles[i];
++		if (same_app(&table[i].key, key))
++			return &table[i];
+ 	return NULL;
++}
++
++static struct launch_profile *select_slot(struct launch_profile *table,
++					  unsigned int *cursor)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(profiles); i++)
++		if (!table[i].key.uid || time_after_eq(jiffies, table[i].expires))
++			return &table[i];
++	return &table[(*cursor)++ % ARRAY_SIZE(profiles)];
++}
++
++static bool same_apk(const struct launch_file *a, const struct launch_file *b)
++{
++	return a->ino == b->ino && a->sec == b->sec && a->nsec == b->nsec &&
++	       a->pages == b->pages && !strcmp(a->path, b->path);
++}
++
++/*
++ * Cancellation and completion both send LB_STOP. Never replace a live
++ * profile for the same APK. Publish only pages seen in two windows.
++ * An unconfirmed window cannot evict a confirmed profile.
++ */
++static void finish_learning(struct launch_profile *p, struct launch_profile *trial)
++{
++	struct launch_file *apk = &learning.apk;
++	unsigned int i;
++
++	if (p) {
++		if (time_before(jiffies, p->expires) && same_apk(&p->apk, apk))
++			return;
++		memset(p, 0, sizeof(*p));
++	}
++
++	if (trial && time_before(jiffies, trial->expires) && same_apk(&trial->apk, apk)) {
++		for (i = 0; i < ARRAY_SIZE(apk->bitmap); i++)
++			if (apk->bitmap[i] & trial->apk.bitmap[i])
++				break;
++		if (i < ARRAY_SIZE(apk->bitmap)) {
++			for (i = 0; i < ARRAY_SIZE(apk->bitmap); i++)
++				apk->bitmap[i] &= trial->apk.bitmap[i];
++			if (!p)
++				p = select_slot(profiles, &victim);
++			*p = learning;
++			p->expires = jiffies + 30 * 60 * HZ;
++			memset(trial, 0, sizeof(*trial));
++			stats.saved++;
++			return;
++		}
++	}
++
++	if (!trial)
++		trial = select_slot(trials, &trial_victim);
++	*trial = learning;
++	trial->expires = jiffies + 30 * 60 * HZ;
++	stats.staged++;
+ }
+ 
+ static void reset_learning(void)
+@@ -216,25 +277,23 @@
+ 
+ static void launch_control(unsigned int cmd, const struct launch_key *key)
+ {
+-	struct launch_profile *p = lookup_app(key);
++	struct launch_profile *p = lookup_app(profiles, key);
++	struct launch_profile *trial = lookup_app(trials, key);
+ 	bool active = same_app(&learning.key, key);
+ 
+ 	if (cmd == LB_CLEAR) {
+ 		if (p)
+ 			memset(p, 0, sizeof(*p));
++		if (trial)
++			memset(trial, 0, sizeof(*trial));
+ 		if (active)
+ 			reset_learning();
+ 		stats.cleared++;
+ 	} else if (cmd == LB_STOP) {
+ 		if (!active)
+ 			return;
+-		if (learned) {
+-			if (!p)
+-				p = &profiles[victim++ % ARRAY_SIZE(profiles)];
+-			*p = learning;
+-			p->expires = jiffies + 30 * 60 * HZ;
+-			stats.saved++;
+-		}
++		if (learned)
++			finish_learning(p, trial);
+ 		reset_learning();
+ 	} else if (active) {
+ 		/* Render and dex thread notifications must not restart the window. */
+@@ -273,7 +332,7 @@
+ 	low = si_mem_available() < (SZ_256M >> PAGE_SHIFT);
+ 	spin_lock(&launch_lock);
+ 	expire_learning();
+-	p = lookup_app(key);
++	p = lookup_app(profiles, key);
+ 	if (!enabled) {
+ 		ret = -ENODEV;
+ 	} else if (low) {
+@@ -366,9 +425,10 @@
+ {
+ 	spin_lock(&launch_lock);
+ 	expire_learning();
+-	seq_printf(m, "enabled %u busy %u starts %llu pages %llu saved %llu cleared %llu expired %llu misses %llu pressure %llu delivered %llu\n",
++	seq_printf(m, "enabled %u busy %u starts %llu pages %llu saved %llu cleared %llu expired %llu misses %llu pressure %llu delivered %llu staged %llu\n",
+ 		   enabled, !!learning.key.uid, stats.starts, stats.pages, stats.saved,
+-		   stats.cleared, stats.expired, stats.misses, stats.pressure, stats.delivered);
++		   stats.cleared, stats.expired, stats.misses, stats.pressure, stats.delivered,
++		   stats.staged);
+ 	spin_unlock(&launch_lock);
+ 	return 0;
+ }
+@@ -431,6 +491,7 @@
+ 	spin_lock(&launch_lock);
+ 	memset(&learning, 0, sizeof(learning));
+ 	memset(profiles, 0, sizeof(profiles));
++	memset(trials, 0, sizeof(trials));
+ 	spin_unlock(&launch_lock);
+ 	return 0;
+ }

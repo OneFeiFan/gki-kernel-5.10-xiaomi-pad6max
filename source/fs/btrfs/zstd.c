@@ -561,8 +561,7 @@ int zstd_decompress_bio(struct list_head *ws, struct compressed_bio *cb)
 			ZSTD_BTRFS_MAX_INPUT, workspace->mem, workspace->size);
 	if (!stream) {
 		pr_debug("BTRFS: zstd_init_dstream failed\n");
-		ret = -EIO;
-		goto done;
+		return -EIO;
 	}
 
 	workspace->in_buf.src = kmap(pages_in[page_in_index]);
@@ -593,12 +592,14 @@ int zstd_decompress_bio(struct list_head *ws, struct compressed_bio *cb)
 		if (ret == 0)
 			break;
 
-		if (workspace->in_buf.pos >= srclen)
-			break;
-
 		/* Check if we've hit the end of a frame */
 		if (ret2 == 0)
 			break;
+
+		if (workspace->in_buf.pos >= srclen) {
+			ret = -EIO;
+			goto done;
+		}
 
 		if (workspace->in_buf.pos == workspace->in_buf.size) {
 			kunmap(pages_in[page_in_index++]);
@@ -686,7 +687,7 @@ int zstd_decompress(struct list_head *ws, unsigned char *data_in,
 			buf_offset = 0;
 
 		bytes = min_t(unsigned long, destlen - pg_offset,
-				workspace->out_buf.size - buf_offset);
+				total_out - buf_start - buf_offset);
 
 		kaddr = kmap_atomic(dest_page);
 		memcpy(kaddr + pg_offset, workspace->out_buf.dst + buf_offset,

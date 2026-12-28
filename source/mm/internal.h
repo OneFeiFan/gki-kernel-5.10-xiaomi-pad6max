@@ -586,6 +586,30 @@ extern unsigned long  __must_check vm_mmap_pgoff(struct file *, unsigned long,
         unsigned long, unsigned long,
         unsigned long, unsigned long);
 
+/* Only compare PFNs of pages already isolated in this batch. */
+#define YUDI_LOOK_RADIUS	7
+
+struct yudi_look_window {
+	unsigned long pfns[2 * YUDI_LOOK_RADIUS];
+	unsigned int nr;
+	unsigned int age;
+	unsigned int scans;
+};
+
+#if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS) && defined(CONFIG_MMU)
+bool yudi_look_vendor_hooks(void);
+int yudi_page_referenced(struct page *page, unsigned long *vm_flags,
+			 struct yudi_look_window *window);
+#else
+static inline bool yudi_look_vendor_hooks(void)
+{
+	return true;
+}
+#endif
+
+/* Private reclaim path. Only a contended rmap walk is retryable. */
+bool try_to_unmap_file_nowait(struct page *page, bool *contended);
+
 extern void set_pageblock_order(void);
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 					    struct list_head *page_list);

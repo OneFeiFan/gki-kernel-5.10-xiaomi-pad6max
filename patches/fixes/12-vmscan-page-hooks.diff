@@ -1,0 +1,24 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 682ad7b4b3c6b62892086fa9972ab04e3b5e715e..7f65ce606503b4aefbd9580103dba7cff5fd2b95 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2388,8 +2388,6 @@ static void shrink_active_list(unsigned long nr_to_scan,
+ 	unsigned nr_rotated = 0;
+ 	int file = is_file_lru(lru);
+ 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+-	bool bypass = false;
+-	bool should_protect = false;
+ 
+ 	lru_add_drain();
+ 
+@@ -2407,6 +2405,10 @@ static void shrink_active_list(unsigned long nr_to_scan,
+ 	spin_unlock_irq(&pgdat->lru_lock);
+ 
+ 	while (!list_empty(&l_hold)) {
++		/* A vendor hook may set a flag only on a positive match. */
++		bool bypass = false;
++		bool should_protect = false;
++
+ 		cond_resched();
+ 		page = lru_to_page(&l_hold);
+ 		list_del(&page->lru);

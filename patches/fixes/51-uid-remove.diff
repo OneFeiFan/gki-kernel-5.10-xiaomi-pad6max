@@ -1,0 +1,59 @@
+diff --git a/drivers/misc/uid_sys_stats.c b/drivers/misc/uid_sys_stats.c
+--- a/drivers/misc/uid_sys_stats.c
++++ b/drivers/misc/uid_sys_stats.c
+@@ -294,36 +294,38 @@
+ {
+ 	char uids[128];
+ 	char *start_uid, *end_uid = NULL;
+-	long int uid_start = 0, uid_end = 0;
++	uid_t first, last;
++	unsigned int i, buckets;
++	bool all;
+ 
+ 	if (count >= sizeof(uids))
+-		count = sizeof(uids) - 1;
+-
++		return -EINVAL;
+ 	if (copy_from_user(uids, buffer, count))
+ 		return -EFAULT;
+ 
+ 	uids[count] = '\0';
+ 	end_uid = uids;
+ 	start_uid = strsep(&end_uid, "-");
+-
+-	if (!start_uid || !end_uid)
++	if (!end_uid || kstrtouint(start_uid, 10, &first) ||
++	    kstrtouint(end_uid, 10, &last) || last < first)
+ 		return -EINVAL;
+ 
+-	if (kstrtol(start_uid, 10, &uid_start) != 0 ||
+-		kstrtol(end_uid, 10, &uid_end) != 0) {
+-		return -EINVAL;
+-	}
+-
+-	for (; uid_start <= uid_end; uid_start++) {
+-		struct uid_entry *uid_entry;
++	/* A full range can be one larger than UINT_MAX. Visit each bucket
++	 * once for wide ranges, without iterating through absent UIDs.
++	 */
++	all = last - first >= UID_HASH_NUMS - 1;
++	buckets = all ? UID_HASH_NUMS : last - first + 1;
++	for (i = 0; i < buckets; i++) {
++		struct uid_entry *entry;
+ 		struct hlist_node *tmp;
+-		u32 bkt = uid_to_bkt((uid_t)uid_start);
++		u32 bkt = all ? i : uid_to_bkt(first + i);
+ 
+ 		lock_proc_bucket(bkt);
+-		for_each_uid_entry_safe(uid_entry, tmp, bkt) {
+-			if (uid_start == uid_entry->uid) {
+-				hash_del(&uid_entry->hash);
+-				kfree(uid_entry);
++		for_each_uid_entry_safe(entry, tmp, bkt) {
++			if (all ? (entry->uid >= first && entry->uid <= last) :
++			    entry->uid == first + i) {
++				hash_del(&entry->hash);
++				kfree(entry);
+ 			}
+ 		}
+ 		unlock_proc_bucket(bkt);

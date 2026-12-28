@@ -305,7 +305,7 @@ static int lz4_decompress_pages(struct decompress_io_ctx *dic)
 						dic->clen, dic->rlen, false);
 #else
 	ret = LZ4_decompress_safe(dic->cbuf->cdata, dic->rbuf,
-						dic->clen, dic->rlen, false);
+						dic->clen, dic->rlen);
 #endif
 	if (ret < 0) {
 		printk_ratelimited("%sF2FS-fs (%s): lz4 decompress failed, ret:%d\n",
@@ -402,6 +402,9 @@ static int zstd_compress_pages(struct compress_ctx *cc)
 		return -EIO;
 	}
 
+	if (inbuf.pos != inbuf.size)
+		return -EAGAIN;
+
 	ret = zstd_end_stream(stream, &outbuf);
 	if (zstd_is_error(ret)) {
 		printk_ratelimited("%sF2FS-fs (%s): %s zstd_end_stream returned %d\n",
@@ -474,18 +477,17 @@ static int zstd_decompress_pages(struct decompress_io_ctx *dic)
 
 	ret = zstd_decompress_stream(stream, &outbuf, &inbuf);
 	if (zstd_is_error(ret)) {
-		printk_ratelimited("%sF2FS-fs (%s): %s zstd_compress_stream failed, ret: %d\n",
+		printk_ratelimited("%sF2FS-fs (%s): %s zstd_decompress_stream failed, ret: %d\n",
 				KERN_ERR, dic->sbi->sb->s_id,
 				__func__, zstd_get_error_code(ret));
 		return -EIO;
 	}
 
-	if (dic->rlen != outbuf.pos) {
-		printk_ratelimited("%sF2FS-fs (%s): %s ZSTD invalid rlen:%zu, "
-				"expected:%lu\n", KERN_ERR,
-				dic->sbi->sb->s_id,
-				__func__, dic->rlen,
-				PAGE_SIZE << dic->log_cluster_size);
+	/* A full output buffer alone does not mean the frame ended. */
+	if (ret || outbuf.pos != dic->rlen) {
+		printk_ratelimited("%sF2FS-fs (%s): %s zstd frame ret=%d, output=%zu/%zu\n",
+				KERN_ERR, dic->sbi->sb->s_id, __func__, ret,
+				outbuf.pos, dic->rlen);
 		return -EIO;
 	}
 

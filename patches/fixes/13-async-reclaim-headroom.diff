@@ -1,0 +1,34 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 7f65ce606503b4aefbd9580103dba7cff5fd2b95..2ac8a2f54cd169891b0dcac31fdfa5fd397ad819 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1110,6 +1110,19 @@ static bool file_reclaim_fits(unsigned long pending, unsigned long busy,
+ 	       nr <= FILE_RECLAIM_LIMIT - busy - pending;
+ }
+ 
++/*
++ * The current batch is already in NR_ISOLATED_FILE. Do not retain it
++ * when too_many_isolated() would throttle a GFP_KERNEL direct reclaimer.
++ * Also bound our own charge in case of lagging node counters.
++ */
++static bool file_reclaim_headroom(pg_data_t *pgdat, unsigned long charge)
++{
++	unsigned long threshold = node_page_state(pgdat, NR_INACTIVE_FILE) >> 3;
++
++	return charge <= threshold &&
++	       node_page_state(pgdat, NR_ISOLATED_FILE) <= threshold;
++}
++
+ /*
+  * The caller passes the isolation reference and must not touch a page
+  * after a successful transfer, even before shrink_page_list returns.
+@@ -1122,7 +1135,8 @@ static bool file_reclaim_enqueue(pg_data_t *pgdat, struct page *page,
+ 
+ 	spin_lock(&file_reclaim_lock);
+ 	if (q->wq && file_reclaim_enabled() &&
+-	    file_reclaim_fits(q->pending, q->busy, nr)) {
++	    file_reclaim_fits(q->pending, q->busy, nr) &&
++	    file_reclaim_headroom(pgdat, q->pending + q->busy + nr)) {
+ 		list_add_tail(&page->lru, &q->pages);
+ 		q->pending += nr;
+ 		q->peak = max(q->peak, q->pending + q->busy);

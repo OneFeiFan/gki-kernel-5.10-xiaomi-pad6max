@@ -2092,6 +2092,9 @@ static __latent_entropy struct task_struct *copy_process(
 	p = dup_task_struct(current, node);
 	if (!p)
 		goto fork_out;
+#ifdef CONFIG_UID_SYS_STATS
+	task_clear_uid_accounted(p);
+#endif
 	if (args->io_thread) {
 		/*
 		 * Mark us an IO worker, and block any signal that isn't

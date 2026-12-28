@@ -1,0 +1,26 @@
+{
+  "ack_commit": "8059ae219630120955ce6281668ffa709fd87521",
+  "ack_tree": "8a63873942a7292cc9b72a7afa8c3dfcbd50be1c",
+  "bootstrap_commit": "3ab5ff9b73489062ddcd7dc284e972aa6510c2b1",
+  "android_commit": "3ab5ff9b73489062ddcd7dc284e972aa6510c2b1",
+  "fki_commit": "82bdfaa2874b02ff07b61e857a7db7f73cc58c2d",
+  "fki_patch": "patches/yudi-fki-gki-5.10.272.patch",
+  "trees": {
+    "generic": "f2545102b9ea16eb087e81a0b0f50770173d0063",
+    "android": "2eaa32fda05643fb9672a89502f46d6b48567141",
+    "fki": "184047967221470b04117d2280283edbbb1ad917"
+  },
+  "requires": {
+    "0005": {"layout": ["0004"]},
+    "0009": {"context": ["0008"]},
+    "0016": {"feature": ["0014", "0015"]},
+    "0017": {"feature": ["0016"]},
+    "0042": {"context": ["0041"]},
+    "0047": {"feature": ["0016", "0017"]},
+    "0048": {"context": ["0047"]}
+  },
+  "symvers_sha256": {
+    "android": "68edc87161e6bc70599b0381278da063fe7a5228fee9c4bac302c249118d2bd8",
+    "fki": "437e515968a487b3e9ecda6b6290c9de64a0edbfc03693b079002204b333d1f0"
+  }
+}

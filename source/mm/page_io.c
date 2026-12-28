@@ -12,6 +12,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/moduleparam.h>
 #include <linux/kernel_stat.h>
 #include <linux/gfp.h>
 #include <linux/pagemap.h>
@@ -195,28 +196,28 @@ bad_bmap:
 
 static bool swap_sched_async_compress(struct page *page)
 {
-	struct swap_info_struct *sis;
-	int node_id = numa_node_id();
+	struct kcompress_t *kc = &kcompress_data[numa_node_id()];
+	bool queued = false;
 
-	if (unlikely(!kcompress_data[node_id].kcompressd))
+	if (!current_is_kswapd() || !PageAnon(page) ||
+	    !data_race(page_swap_info(page)->flags & SWP_SYNCHRONOUS_IO))
 		return false;
 
-	if (!current_is_kswapd())
-		return false;
-
-	if (!PageAnon(page))
-		return false;
-
-	sis = page_swap_info(page);
-	if (data_race(sis->flags & SWP_SYNCHRONOUS_IO)) {
-		if (kfifo_avail(&kcompress_data[node_id].kcompress_fifo) >= sizeof(page) &&
-			kfifo_in(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page))) {
-			wake_up_interruptible(&kcompress_data[node_id].kcompressd_wait);
-			return true;
-		}
-	}
-
-	return false;
+	/*
+	 * The producer can drop its isolation reference before the worker
+	 * has finished accounting a synchronous write that unlocks the page.
+	 */
+	get_page(page);
+	/* Multiple kswapd producers share a single consumer per node. */
+	spin_lock(&kc->producer_lock);
+	if (kc->accepting && kfifo_avail(&kc->kcompress_fifo) >= sizeof(page))
+		queued = kfifo_in(&kc->kcompress_fifo, &page, sizeof(page)) == sizeof(page);
+	spin_unlock(&kc->producer_lock);
+	if (queued)
+		wake_up_interruptible(&kc->kcompressd_wait);
+	else
+		put_page(page);
+	return queued;
 }
 
 /*
@@ -264,7 +265,7 @@ out:
 int kcompressd(void *p)
 {
 	pg_data_t *pgdat = (pg_data_t *)p;
-	int node_id = pgdat->node_id;
+	struct kcompress_t *kc = &kcompress_data[pgdat->node_id];
 	struct page *page;
 	struct writeback_control wbc = {
 		.sync_mode = WB_SYNC_NONE,
@@ -288,15 +289,27 @@ int kcompressd(void *p)
 	 */
 	current->flags |= PF_MEMALLOC | PF_KSWAPD;
 
-	while (!kthread_should_stop()) {
-		wait_event_interruptible(kcompress_data[node_id].kcompressd_wait,
-				!kfifo_is_empty(&kcompress_data[node_id].kcompress_fifo));
+	/* Do not transfer ownership until this thread can drain the FIFO. */
+	spin_lock(&kc->producer_lock);
+	kc->accepting = true;
+	spin_unlock(&kc->producer_lock);
+	for (;;) {
+		bool stopping;
 
-		while (!kfifo_is_empty(&kcompress_data[node_id].kcompress_fifo)) {
-			if (kfifo_out(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page))) {
-				__swap_writepage(page, &wbc, end_swap_bio_write);
-			}
+		wait_event_interruptible(kc->kcompressd_wait,
+				kthread_should_stop() || !kfifo_is_empty(&kc->kcompress_fifo));
+		stopping = kthread_should_stop();
+		if (stopping) {
+			spin_lock(&kc->producer_lock);
+			kc->accepting = false;
+			spin_unlock(&kc->producer_lock);
 		}
+		while (kfifo_out(&kc->kcompress_fifo, &page, sizeof(page)) == sizeof(page)) {
+			__swap_writepage(page, &wbc, end_swap_bio_write);
+			put_page(page);
+		}
+		if (stopping)
+			break;
 	}
 	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
 
@@ -328,6 +341,150 @@ static void bio_associate_blkg_from_page(struct bio *bio, struct page *page)
 #else
 #define bio_associate_blkg_from_page(bio, page)		do { } while (0)
 #endif /* CONFIG_MEMCG && CONFIG_BLK_CGROUP */
+
+#if defined(CONFIG_ZRAM) && defined(CONFIG_ZRAM_WRITEBACK)
+static unsigned int zram_bio __read_mostly;
+
+struct zram_bio_counts {
+	atomic64_t backed, source, sync, filtered, eligible;
+	atomic64_t plug, nested, blkg;
+	atomic64_t offline, full, ready;
+};
+
+static struct zram_bio_counts zram_counts;
+
+static int zram_bio_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int mode;
+	int ret;
+
+	ret = kstrtouint(val, 0, &mode);
+	if (ret)
+		return ret;
+	if (mode > 1)
+		return -EINVAL;
+	WRITE_ONCE(zram_bio, mode);
+	return 0;
+}
+
+static const struct kernel_param_ops zram_bio_ops = {
+	.set = zram_bio_set,
+	.get = param_get_uint,
+};
+module_param_cb(zram_bio, &zram_bio_ops, &zram_bio, 0600);
+MODULE_PARM_DESC(zram_bio, "Observe swap writes to writeback ZRAM (0 off, 1 count)");
+
+static int zram_bio_stats_get(char *buf, const struct kernel_param *kp)
+{
+	const struct zram_bio_counts *c = &zram_counts;
+	int n;
+
+	n = scnprintf(buf, PAGE_SIZE, "enabled %u\n", READ_ONCE(zram_bio));
+	n += scnprintf(buf + n, PAGE_SIZE - n,
+		       "backed %lld source %lld sync %lld filtered %lld eligible %lld",
+		       atomic64_read(&c->backed), atomic64_read(&c->source),
+		       atomic64_read(&c->sync), atomic64_read(&c->filtered),
+		       atomic64_read(&c->eligible));
+	n += scnprintf(buf + n, PAGE_SIZE - n,
+		       " plug %lld nested %lld blkg %lld offline %lld full %lld ready %lld\n",
+		       atomic64_read(&c->plug), atomic64_read(&c->nested),
+		       atomic64_read(&c->blkg), atomic64_read(&c->offline),
+		       atomic64_read(&c->full), atomic64_read(&c->ready));
+	return n;
+}
+
+/* Boot parameters can reach .set even for a read-only sysfs attribute. */
+static int zram_bio_stats_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops zram_bio_stats_ops = {
+	.set = zram_bio_stats_set,
+	.get = zram_bio_stats_get,
+};
+module_param_cb(zram_bio_stats, &zram_bio_stats_ops, NULL, 0400);
+
+/* PF_KSWAPD alone also matches the Kcompressd consumer. */
+static bool zram_bio_kswapd(pg_data_t *pgdat)
+{
+	int i;
+
+	if (!current_is_kswapd())
+		return false;
+	if (current == READ_ONCE(pgdat->kswapd))
+		return true;
+	for (i = 0; i < MAX_KSWAPD_THREADS; i++)
+		if (current == READ_ONCE(pgdat->mkswapd[i]))
+			return true;
+	return false;
+}
+
+/*
+ * Observe the completed BIO setup while the caller still holds the page
+ * lock. Do not transfer ownership or move submission out of its task.
+ */
+static void observe_zram_bio(struct page *page, struct swap_info_struct *sis,
+			     struct writeback_control *wbc, struct bio *bio)
+{
+	const unsigned long required = SWP_BLKDEV | SWP_VALID | SWP_WRITEOK;
+	struct zram_bio_counts *c = &zram_counts;
+	struct kcompress_t *kc;
+	atomic64_t *state;
+	unsigned long flags;
+	int nid;
+
+	if (likely(!READ_ONCE(zram_bio)) || !zram_is_wb_disk(bio->bi_disk))
+		return;
+
+	atomic64_inc(&c->backed);
+	flags = READ_ONCE(sis->flags);
+	if ((flags & SWP_SYNCHRONOUS_IO) || wbc->sync_mode != WB_SYNC_NONE ||
+	    wbc->for_sync || (bio->bi_opf & REQ_SYNC)) {
+		atomic64_inc(&c->sync);
+		return;
+	}
+	nid = numa_node_id();
+	if (!wbc->for_reclaim || !zram_bio_kswapd(NODE_DATA(nid))) {
+		atomic64_inc(&c->source);
+		return;
+	}
+	if ((flags & (required | SWP_FS_OPS)) != required ||
+	    bio->bi_opf != (REQ_OP_WRITE | REQ_SWAP) || !PageAnon(page) ||
+	    !PageSwapCache(page) || !PageLocked(page) || PageWriteback(page) ||
+	    PageCompound(page)) {
+		atomic64_inc(&c->filtered);
+		return;
+	}
+
+	atomic64_inc(&c->eligible);
+	if (current->plug)
+		atomic64_inc(&c->plug);
+	if (current->bio_list)
+		atomic64_inc(&c->nested);
+#ifdef CONFIG_BLK_CGROUP
+	if (bio->bi_blkg)
+		atomic64_inc(&c->blkg);
+#endif
+
+	/* Match the existing page producer. This snapshot reserves no slot. */
+	kc = &kcompress_data[nid];
+	spin_lock(&kc->producer_lock);
+	if (!kc->accepting)
+		state = &c->offline;
+	else if (kfifo_avail(&kc->kcompress_fifo) < sizeof(page))
+		state = &c->full;
+	else
+		state = &c->ready;
+	spin_unlock(&kc->producer_lock);
+	atomic64_inc(state);
+}
+#else
+static inline void observe_zram_bio(struct page *page, struct swap_info_struct *sis,
+				    struct writeback_control *wbc, struct bio *bio)
+{
+}
+#endif
 
 int __swap_writepage(struct page *page, struct writeback_control *wbc,
 		bio_end_io_t end_write_func)
@@ -396,6 +553,7 @@ int __swap_writepage(struct page *page, struct writeback_control *wbc,
 	}
 	bio->bi_opf = REQ_OP_WRITE | REQ_SWAP | wbc_to_write_flags(wbc);
 	bio_associate_blkg_from_page(bio, page);
+	observe_zram_bio(page, sis, wbc, bio);
 	trace_android_vh_count_swpout_vm_event(sis, page, &skip);
 	if (!skip)
 		count_swpout_vm_event(page);

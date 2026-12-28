@@ -1,0 +1,12 @@
+diff --git a/fs/btrfs/zstd.c b/fs/btrfs/zstd.c
+--- a/fs/btrfs/zstd.c
++++ b/fs/btrfs/zstd.c
+@@ -686,7 +686,7 @@
+ 			buf_offset = 0;
+ 
+ 		bytes = min_t(unsigned long, destlen - pg_offset,
+-				workspace->out_buf.size - buf_offset);
++				total_out - buf_start - buf_offset);
+ 
+ 		kaddr = kmap_atomic(dest_page);
+ 		memcpy(kaddr + pg_offset, workspace->out_buf.dst + buf_offset,
