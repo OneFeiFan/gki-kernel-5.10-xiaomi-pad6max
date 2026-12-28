@@ -4,8 +4,19 @@
 
 - 对应内核 Image 的 SHA-256 为 `89829edda3db334ec2743d43a00a47129a832955cbc117dc5ae0b2606801f145`，设备 boot.img 的 SHA-256 为 `691f9d1764982f967a3b10fdd22fb6bee003abcd0029d0c3cdd7d996227b74a2`。启动镜像还取决于本机 ramdisk 和启动参数。
 - [四处改动](patches/rec-fit/0001-fki-contig-fill.patch)供基线仓库根目录重放一次。当前分支请直接使用源码，勿叠加补丁或再次执行 host.py。另见[输入及输出](patches/rec-fit/fit.json)和[构建摘要](patches/rec-fit/kernel.sha256)。
-- 从基线重建请看[构建步骤](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-FIT.md)、[生成器](https://github.com/OneFeiFan/yudi-macos-xnu/tree/c41dace20482c38afbd84af006dd19f6cf226a50/tools/boot-menu/memory/fit)和[实机记录](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-FIT-START.md)。[运行包记录](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-WIFI-CONNECTION.md)列出了联网限制。
+- 从基线重建请看[构建步骤](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-FIT.md)、[生成器](https://github.com/OneFeiFan/yudi-macos-xnu/tree/c41dace20482c38afbd84af006dd19f6cf226a50/tools/boot-menu/memory/fit)、[模块配对](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-FIT-START.md)和[后续实机记录](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-JOINT-DAY.md)。[运行包记录](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-WIFI-CONNECTION.md)列出了联网限制。
 - 本版本独立于 pre.2 和开发中的 73 份修复。此处只提供源码和摘要，未发布可刷镜像。
+
+## 复现实机内核
+
+本分支 `source/` 与 [2fdb9dd](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/tree/2fdb9dd02aa4ade4bdd9fb9103ab61c237888c43) 完全相同。这里一并收录[原构建工具](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/tree/5db9ef9b0e9bfd1eea8884a93f790285efebc8e4/tools/prepare-build.sh)，方便按配套工程的 [REC-FIT.md](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-FIT.md) 操作。有两种用法。
+
+1. 审查成品源码时直接查看本分支的 `source/`。本目录已含四项改动。
+2. 复现原构建记录时请保留本分支的提交历史，把配套工程文档中的 `GKI` 指向当前仓库，`ACK_ROOT` 指向匹配的 ACK 工具链。清除 `YUDI_FROM_PATCHES` 和 `YUDI_FIXES` 两个环境变量。使用 `tools/prepare-build.sh fki 新目录 82bdfaa2874b02ff07b61e857a7db7f73cc58c2d` 导出原始基线，然后在集成仓库的 `out/` 下运行该文档中的 `host.py` 一次。输出应与 [fit.json](patches/rec-fit/fit.json) 相同。后续继续按该文档构建和配对。
+
+此处只需要普通 Git 导出模式。若要从 ACK 重放整套开发补丁，请使用[独立的修复工具及清单](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/tree/5db9ef9b0e9bfd1eea8884a93f790285efebc8e4)。两条路径的内核内容不同。
+
+---
 
 小米平板 6 Max（yudi，骁龙 8+ Gen 1）的 GKI 内核，基于 Android 通用内核 android12-5.10（Linux 5.10.272）。
 
