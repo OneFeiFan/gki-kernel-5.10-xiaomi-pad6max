@@ -13,8 +13,12 @@
 
 #include "sync_debug.h"
 
+#ifdef CONFIG_YUDI_MI_SW_SYNC
+#include <linux/miscdevice.h>
+#else
 #define CREATE_TRACE_POINTS
 #include "sync_trace.h"
+#endif
 
 /*
  * SW SYNC validation framework
@@ -25,7 +29,8 @@
  *
  * To start the framework just open:
  *
- * <debugfs>/sync/sw_sync
+ * <debugfs>/sync/sw_sync or, on Yudi with the compatibility device,
+ * /dev/mi_sw_sync. Only one of these interfaces can be built at a time.
  *
  * That will create a sync timeline, all fences created under this timeline
  * file descriptor will belong to the this timeline.
@@ -43,7 +48,7 @@
  *
  * struct sw_sync_create_fence_data
  * @value:	the seqno to initialise the fence with
- * @name:	the name of the new sync point
+ * @name:	reserved name, copied back unchanged
  * @fence:	return the fd of the new sync_file with the created fence
  */
 struct sw_sync_create_fence_data {
@@ -91,7 +96,9 @@ static struct sync_timeline *sync_timeline_create(const char *name)
 	INIT_LIST_HEAD(&obj->pt_list);
 	spin_lock_init(&obj->lock);
 
+#ifdef CONFIG_SW_SYNC
 	sync_timeline_debug_add(obj);
+#endif
 
 	return obj;
 }
@@ -101,7 +108,9 @@ static void sync_timeline_free(struct kref *kref)
 	struct sync_timeline *obj =
 		container_of(kref, struct sync_timeline, kref);
 
+#ifdef CONFIG_SW_SYNC
 	sync_timeline_debug_remove(obj);
+#endif
 
 	kfree(obj);
 }
@@ -118,7 +127,7 @@ static void sync_timeline_put(struct sync_timeline *obj)
 
 static const char *timeline_fence_get_driver_name(struct dma_fence *fence)
 {
-	return "sw_sync";
+	return IS_ENABLED(CONFIG_YUDI_MI_SW_SYNC) ? "mi_sw_sync" : "sw_sync";
 }
 
 static const char *timeline_fence_get_timeline_name(struct dma_fence *fence)
@@ -149,7 +158,8 @@ static bool timeline_fence_signaled(struct dma_fence *fence)
 {
 	struct sync_timeline *parent = dma_fence_parent(fence);
 
-	return !__dma_fence_is_later(fence->seqno, parent->value, fence->ops);
+	return !__dma_fence_is_later(fence->seqno, READ_ONCE(parent->value),
+				     fence->ops);
 }
 
 static bool timeline_fence_enable_signaling(struct dma_fence *fence)
@@ -168,7 +178,7 @@ static void timeline_fence_timeline_value_str(struct dma_fence *fence,
 {
 	struct sync_timeline *parent = dma_fence_parent(fence);
 
-	snprintf(str, size, "%d", parent->value);
+	snprintf(str, size, "%d", READ_ONCE(parent->value));
 }
 
 static const struct dma_fence_ops timeline_fence_ops = {
@@ -184,31 +194,45 @@ static const struct dma_fence_ops timeline_fence_ops = {
 /**
  * sync_timeline_signal() - signal a status change on a sync_timeline
  * @obj:	sync_timeline to signal
- * @inc:	num to increment on timeline->value
+ * @inc: number to add to timeline->value
+ * @closing: fail all pending fences on the final close
  *
  * A sync implementation should call this any time one of it's fences
  * has signaled or has an error condition.
  */
-static void sync_timeline_signal(struct sync_timeline *obj, unsigned int inc)
+static void sync_timeline_signal(struct sync_timeline *obj, unsigned int inc,
+				 bool closing)
 {
 	LIST_HEAD(signalled);
 	struct sync_pt *pt, *next;
 
-	trace_sync_timeline(obj);
+#ifdef CONFIG_SW_SYNC
+	if (!closing)
+		trace_sync_timeline(obj);
+#endif
 
 	spin_lock_irq(&obj->lock);
 
-	obj->value += inc;
+	WRITE_ONCE(obj->value, obj->value + inc);
 
 	list_for_each_entry_safe(pt, next, &obj->pt_list, link) {
-		if (!timeline_fence_signaled(&pt->base))
+		if (!closing && !timeline_fence_signaled(&pt->base))
 			break;
 
-		dma_fence_get(&pt->base);
-
-		list_move_tail(&pt->link, &signalled);
+		/*
+		 * A final put may already be waiting for obj->lock in
+		 * timeline_fence_release(). Unlink that point without
+		 * reviving it. Pin live points across callbacks and drop
+		 * the pins only after releasing obj->lock, even on close.
+		 */
 		rb_erase(&pt->node, &obj->pt_tree);
-
+		if (!dma_fence_get_rcu(&pt->base)) {
+			list_del_init(&pt->link);
+			continue;
+		}
+		list_move_tail(&pt->link, &signalled);
+		if (closing)
+			dma_fence_set_error(&pt->base, -ENOENT);
 		dma_fence_signal_locked(&pt->base);
 	}
 
@@ -289,8 +313,8 @@ unlock:
  * improper use of this can result in deadlocking kernel drivers from userspace.
  */
 
-/* opening sw_sync create a new sync obj */
-static int sw_sync_debugfs_open(struct inode *inode, struct file *file)
+/* Each open owns a distinct timeline. */
+static int sw_sync_open(struct inode *inode, struct file *file)
 {
 	struct sync_timeline *obj;
 	char task_comm[TASK_COMM_LEN];
@@ -306,20 +330,11 @@ static int sw_sync_debugfs_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static int sw_sync_debugfs_release(struct inode *inode, struct file *file)
+static int sw_sync_release(struct inode *inode, struct file *file)
 {
 	struct sync_timeline *obj = file->private_data;
-	struct sync_pt *pt, *next;
 
-	spin_lock_irq(&obj->lock);
-
-	list_for_each_entry_safe(pt, next, &obj->pt_list, link) {
-		dma_fence_set_error(&pt->base, -ENOENT);
-		dma_fence_signal_locked(&pt->base);
-	}
-
-	spin_unlock_irq(&obj->lock);
-
+	sync_timeline_signal(obj, 0, true);
 	sync_timeline_put(obj);
 	return 0;
 }
@@ -377,12 +392,12 @@ static long sw_sync_ioctl_inc(struct sync_timeline *obj, unsigned long arg)
 	if (copy_from_user(&value, (void __user *)arg, sizeof(value)))
 		return -EFAULT;
 
-	while (value > INT_MAX)  {
-		sync_timeline_signal(obj, INT_MAX);
+	while (value > INT_MAX) {
+		sync_timeline_signal(obj, INT_MAX, false);
 		value -= INT_MAX;
 	}
 
-	sync_timeline_signal(obj, value);
+	sync_timeline_signal(obj, value, false);
 
 	return 0;
 }
@@ -404,9 +419,35 @@ static long sw_sync_ioctl(struct file *file, unsigned int cmd,
 	}
 }
 
+#ifdef CONFIG_YUDI_MI_SW_SYNC
+static const struct file_operations mi_sw_sync_fops = {
+#else
 const struct file_operations sw_sync_debugfs_fops = {
-	.open           = sw_sync_debugfs_open,
-	.release        = sw_sync_debugfs_release,
+#endif
+	.open = sw_sync_open,
+	.release = sw_sync_release,
 	.unlocked_ioctl = sw_sync_ioctl,
-	.compat_ioctl	= compat_ptr_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 };
+
+#ifdef CONFIG_YUDI_MI_SW_SYNC
+/* Both ioctl arguments have the same layout for native and compat tasks. */
+static_assert(sizeof(struct sw_sync_create_fence_data) == 40);
+static_assert(offsetof(struct sw_sync_create_fence_data, name) == 4);
+static_assert(offsetof(struct sw_sync_create_fence_data, fence) == 36);
+static_assert(SW_SYNC_IOC_CREATE_FENCE == 0xc0285700U);
+static_assert(SW_SYNC_IOC_INC == 0x40045701U);
+
+static struct miscdevice mi_sw_sync_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "mi_sw_sync",
+	.fops = &mi_sw_sync_fops,
+	.mode = 0600,
+};
+
+static int __init mi_sw_sync_init(void)
+{
+	return misc_register(&mi_sw_sync_dev);
+}
+device_initcall(mi_sw_sync_init);
+#endif

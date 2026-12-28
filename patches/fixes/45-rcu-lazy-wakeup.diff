@@ -1,0 +1,134 @@
+diff --git a/kernel/rcu/tree_plugin.h b/kernel/rcu/tree_plugin.h
+--- a/kernel/rcu/tree_plugin.h
++++ b/kernel/rcu/tree_plugin.h
+@@ -1702,15 +1702,17 @@
+ static void wake_nocb_gp_defer(struct rcu_data *rdp, int waketype,
+ 			       const char *reason)
+ {
+-	if (waketype == RCU_NOCB_WAKE_LAZY &&
+-			rdp->nocb_defer_wakeup == RCU_NOCB_WAKE_NOT) {
+-		mod_timer(&rdp->nocb_timer, jiffies + jiffies_till_flush);
++	int pending = READ_ONCE(rdp->nocb_defer_wakeup);
++
++	lockdep_assert_held(&rdp->nocb_lock);
++	if (pending < waketype) {
++		/* A non-lazy wake must not inherit the lazy timeout. */
++		if (waketype == RCU_NOCB_WAKE_LAZY)
++			mod_timer(&rdp->nocb_timer,
++				  READ_ONCE(rdp->nocb_bypass_first) + jiffies_till_flush);
++		else if (pending < RCU_NOCB_WAKE)
++			mod_timer(&rdp->nocb_timer, jiffies + 1);
+ 		WRITE_ONCE(rdp->nocb_defer_wakeup, waketype);
+-	} else {
+-		if (rdp->nocb_defer_wakeup == RCU_NOCB_WAKE_NOT)
+-			mod_timer(&rdp->nocb_timer, jiffies + 1);
+-		if (rdp->nocb_defer_wakeup < waketype)
+-			WRITE_ONCE(rdp->nocb_defer_wakeup, waketype);
+ 	}
+ 	trace_rcu_nocb_wake(rcu_state.name, rdp->cpu, reason);
+ }
+@@ -1870,7 +1872,7 @@
+ 	// flush ->nocb_bypass to ->cblist.
+ 	if ((ncbs && !bypass_is_lazy && j != READ_ONCE(rdp->nocb_bypass_first)) ||
+ 	    (ncbs &&  bypass_is_lazy &&
+-	     (time_after(j, READ_ONCE(rdp->nocb_bypass_first) + jiffies_till_flush))) ||
++	     (time_after_eq(j, READ_ONCE(rdp->nocb_bypass_first) + jiffies_till_flush))) ||
+ 	    ncbs >= qhimark) {
+ 		rcu_nocb_lock(rdp);
+ 		*was_alldone = !rcu_segcblist_pend_cbs(&rdp->cblist);
+@@ -1901,6 +1903,7 @@
+ 	rcu_nocb_wait_contended(rdp);
+ 	rcu_nocb_bypass_lock(rdp);
+ 	ncbs = rcu_cblist_n_cbs(&rdp->nocb_bypass);
++	bypass_is_lazy = ncbs == READ_ONCE(rdp->lazy_len);
+ 	rcu_segcblist_inc_len(&rdp->cblist); /* Must precede enqueue. */
+ 	rcu_cblist_enqueue(&rdp->nocb_bypass, rhp);
+ 
+@@ -1971,9 +1974,9 @@
+ 		rdp->qlen_last_fqs_check = len;
+ 		// Only lazy CBs in bypass list
+ 		if (lazy_len && bypass_len == lazy_len) {
+-			rcu_nocb_unlock_irqrestore(rdp, flags);
+ 			wake_nocb_gp_defer(rdp, RCU_NOCB_WAKE_LAZY,
+ 					   TPS("WakeLazy"));
++			rcu_nocb_unlock_irqrestore(rdp, flags);
+ 		} else if (!irqs_disabled_flags(flags)) {
+ 			/* ... if queue was empty ... */
+ 			wake_nocb_gp(rdp, false, flags);
+@@ -2017,7 +2020,8 @@
+ 	trace_rcu_nocb_wake(rcu_state.name, rdp->cpu, TPS("Timer"));
+ 	rcu_nocb_lock_irqsave(rdp, flags);
+ 	smp_mb__after_spinlock(); /* Timer expire before wakeup. */
+-	__call_rcu_nocb_wake(rdp, true, flags);
++	/* A child has non-lazy work even if the leader has only lazy callbacks. */
++	wake_nocb_gp(rdp, rdp->nocb_defer_wakeup == RCU_NOCB_WAKE_FORCE, flags);
+ }
+ 
+ /*
+@@ -2032,7 +2036,6 @@
+ 	unsigned long flags;
+ 	bool gotcbs = false;
+ 	unsigned long j = jiffies;
+-	bool lazy = false;
+ 	bool needwait_gp = false; // This prevents actual uninitialized use.
+ 	bool needwake;
+ 	bool needwake_gp;
+@@ -2058,7 +2061,7 @@
+ 		lazy_ncbs = READ_ONCE(rdp->lazy_len);
+ 
+ 		if (bypass_ncbs && (lazy_ncbs == bypass_ncbs) &&
+-		    (time_after(j, READ_ONCE(rdp->nocb_bypass_first) + jiffies_till_flush) ||
++		    (time_after_eq(j, READ_ONCE(rdp->nocb_bypass_first) + jiffies_till_flush) ||
+ 		     bypass_ncbs > 2 * qhimark)) {
+ 			flush_bypass = true;
+ 		} else if (bypass_ncbs && (lazy_ncbs != bypass_ncbs) &&
+@@ -2080,17 +2083,13 @@
+ 		if (bypass_ncbs) {
+ 			trace_rcu_nocb_wake(rcu_state.name, rdp->cpu,
+ 					    bypass_ncbs == lazy_ncbs ? TPS("Lazy") : TPS("Bypass"));
+-			if (bypass_ncbs == lazy_ncbs)
+-				lazy = true;
+-			else
++			if (bypass_ncbs != lazy_ncbs)
+ 				bypass = true;
++			else if (!rcu_nocb_poll)
++				wake_nocb_gp_defer(rdp, RCU_NOCB_WAKE_LAZY,
++						   TPS("WakeLazyIsDeferred"));
+ 		}
+ 		rnp = rdp->mynode;
+-		if (bypass) {  // Avoid race with first bypass CB.
+-			WRITE_ONCE(my_rdp->nocb_defer_wakeup,
+-				   RCU_NOCB_WAKE_NOT);
+-			del_timer(&my_rdp->nocb_timer);
+-		}
+ 		// Advance callbacks if helpful and low contention.
+ 		needwake_gp = false;
+ 		if (!rcu_segcblist_restempty(&rdp->cblist,
+@@ -2135,22 +2134,11 @@
+ 	my_rdp->nocb_gp_gp = needwait_gp;
+ 	my_rdp->nocb_gp_seq = needwait_gp ? wait_gp_seq : 0;
+ 
+-	// At least one child with non-empty ->nocb_bypass, so set
+-	// timer in order to avoid stranding its callbacks.
+-	if (!rcu_nocb_poll) {
+-		// If bypass list only has lazy CBs. Add a deferred lazy wake up.
+-		if (lazy && !bypass) {
+-			wake_nocb_gp_defer(my_rdp, RCU_NOCB_WAKE_LAZY,
+-					TPS("WakeLazyIsDeferred"));
+-		// Otherwise add a deferred bypass wake up.
+-		} else if (bypass) {
+-			// At least one child with non-empty ->nocb_bypass, so set
+-			// timer in order to avoid stranding its callbacks.
+-			raw_spin_lock_irqsave(&my_rdp->nocb_gp_lock, flags);
+-			mod_timer(&my_rdp->nocb_bypass_timer, j + 2);
+-			raw_spin_unlock_irqrestore(&my_rdp->nocb_gp_lock, flags);
+-			
+-		}
++	/* Lazy lists have their own deadlines. Only mixed lists need this timer. */
++	if (bypass && !rcu_nocb_poll) {
++		raw_spin_lock_irqsave(&my_rdp->nocb_gp_lock, flags);
++		mod_timer(&my_rdp->nocb_bypass_timer, j + 2);
++		raw_spin_unlock_irqrestore(&my_rdp->nocb_gp_lock, flags);
+ 	}
+ 	if (rcu_nocb_poll) {
+ 		/* Polling, so trace if first poll in the series. */

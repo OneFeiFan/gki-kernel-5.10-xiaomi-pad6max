@@ -698,7 +698,7 @@ static int to_kernel_prio(int policy, int user_priority)
 
 static void binder_do_set_priority(struct task_struct *task,
 				   struct binder_priority desired,
-				   bool verify)
+				   bool verify, bool reset_on_fork)
 {
 	int priority; /* user-space prio value */
 	bool has_cap_nice;
@@ -751,8 +751,8 @@ static void binder_do_set_priority(struct task_struct *task,
 
 		params.sched_priority = is_rt_policy(policy) ? priority : 0;
 
-		sched_setscheduler_nocheck(task,
-					   policy | SCHED_RESET_ON_FORK,
+		sched_setscheduler_nocheck(task, policy |
+					   (reset_on_fork ? SCHED_RESET_ON_FORK : 0),
 					   &params);
 	}
 	if (is_fair_policy(policy))
@@ -762,13 +762,295 @@ static void binder_do_set_priority(struct task_struct *task,
 static void binder_set_priority(struct task_struct *task,
 				struct binder_priority desired)
 {
-	binder_do_set_priority(task, desired, /* verify = */ true);
+	binder_do_set_priority(task, desired, true, true);
 }
 
 static void binder_restore_priority(struct task_struct *task,
 				    struct binder_priority desired)
 {
-	binder_do_set_priority(task, desired, /* verify = */ false);
+	binder_do_set_priority(task, desired, false, true);
+}
+
+/*
+ * Keep the original transaction at offset zero for all kfree() paths.
+ * Vendor and OEM slots belong to other users (including binderinfo).
+ * Classification is done on the sender before publication. No task pointers
+ * or pointers into a parent's lifetime are kept in the extension.
+ */
+struct yudi_binder_txn {
+	struct binder_transaction txn;
+	u32 tag;
+	bool origin_rt;
+	bool named;
+	bool surface;
+	bool inherit_rt;
+	bool boosted;
+	bool reset_on_fork;
+	struct binder_priority before_boost;
+};
+
+static_assert(offsetof(struct yudi_binder_txn, txn) == 0);
+
+static bool yudi_sched = true;
+module_param_named(yudi_sched, yudi_sched, bool, 0644);
+MODULE_PARM_DESC(yudi_sched, "Enable scoped scheduling hints on synchronous calls");
+
+/*
+ * Legacy moon_binder registers all three hooks. The priority hook alone
+ * is also used by WALT. Leave binderinfo and observers independent.
+ * Hook presence is a conservative proxy, not a module identity check.
+ */
+static bool yudi_vendor_policy(void)
+{
+	return trace_android_vh_binder_proc_transaction_finish_enabled() &&
+	       trace_android_vh_binder_set_priority_enabled() &&
+	       trace_android_vh_binder_trans_enabled();
+}
+
+static bool yudi_sched_active(void)
+{
+	return READ_ONCE(yudi_sched) && !yudi_vendor_policy();
+}
+
+static atomic64_t yudi_chain_hits = ATOMIC64_INIT(0);
+static atomic64_t yudi_name_hits = ATOMIC64_INIT(0);
+static atomic64_t yudi_surface_hits = ATOMIC64_INIT(0);
+static atomic64_t yudi_blocked = ATOMIC64_INIT(0);
+static atomic64_t yudi_preserved = ATOMIC64_INIT(0);
+static atomic64_t yudi_requests = ATOMIC64_INIT(0);
+static atomic64_t yudi_boosts = ATOMIC64_INIT(0);
+
+static inline struct yudi_binder_txn *yudi_txn(struct binder_transaction *t)
+{
+	return container_of(t, struct yudi_binder_txn, txn);
+}
+
+#define YUDI_UI_MASK 7U
+
+/* Bit positions are part of the classification. Keep the original order. */
+static u32 yudi_task_tag(const char *comm, bool *prefix)
+{
+#define YUDI_NAME(s) { s, sizeof(s) - 1 }
+	static const struct {
+		const char *name;
+		u8 len;
+	} names[] = {
+		YUDI_NAME("com.miui.home"),
+		YUDI_NAME("ndroid.systemui"),
+		YUDI_NAME("surfaceflinger"),
+		YUDI_NAME("cameraserver"),
+		YUDI_NAME("rsonalassistant"),
+		YUDI_NAME(".globallauncher"),
+		YUDI_NAME("cameraserver"),
+		YUDI_NAME("ndroid.settings"),
+		YUDI_NAME(".smile.gifmaker"),
+		YUDI_NAME(".ugc.aweme.lite"),
+		YUDI_NAME("tv.danmaku.bili"),
+		YUDI_NAME("com.UCMobile"),
+		YUDI_NAME("om.tencent.news"),
+		YUDI_NAME("v.douyu.android"),
+		YUDI_NAME("v.imgo.activity"),
+		YUDI_NAME("tencent.qqmusic"),
+		YUDI_NAME("kuaishou.nebula"),
+		YUDI_NAME(".tencent.qqlive"),
+		YUDI_NAME("com.qiyi.video"),
+		YUDI_NAME("com.youku.phone"),
+		YUDI_NAME("m.kugou.android"),
+		YUDI_NAME("com.baidu.tieba"),
+		YUDI_NAME("com.taobao.taobao"),
+		YUDI_NAME("com.sina.weibo"),
+		YUDI_NAME("com.tencent.mm"),
+		YUDI_NAME("id.AlipayGphone"),
+		YUDI_NAME("droid.ugc.aweme"),
+		YUDI_NAME("id.article.news"),
+		YUDI_NAME("ngdong.app.mall"),
+	};
+#undef YUDI_NAME
+	size_t len = strlen(comm);
+	unsigned int i;
+
+	static_assert(ARRAY_SIZE(names) == 29);
+	*prefix = false;
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		const char *pos;
+
+		if (len < names[i].len)
+			continue;
+		pos = strstr(comm, names[i].name);
+		if (pos) {
+			*prefix = pos == comm;
+			return BIT(i);
+		}
+	}
+	return 0;
+}
+
+static bool yudi_named_rt(const char *leader, const char *comm, bool surface,
+			  bool main_match)
+{
+	if (main_match)
+		return true;
+	if (surface && str_has_prefix(leader, "com.miui.home") &&
+	    str_has_prefix(comm, "RenderThread"))
+		return true;
+	if (str_has_prefix(leader, "surfaceflinger") &&
+	    str_has_prefix(comm, "passBlur"))
+		return true;
+	if (str_has_prefix(leader, "cameraserver") &&
+	    str_has_prefix(comm, "C3Dev-") && strstr(comm, "-ReqQ"))
+		return true;
+	return str_has_prefix(leader, "ndroid.systemui") &&
+	       (str_has_prefix(comm, "wmshell.main") ||
+		str_has_prefix(comm, "ll.splashscreen") ||
+		str_has_prefix(comm, "allocateBuffers"));
+}
+
+/* comm is a hint, never authority to request real-time scheduling. */
+static bool yudi_rt_allowed(struct task_struct *task)
+{
+	return task_rlimit(task, RLIMIT_RTPRIO) >= 1 ||
+	       has_capability_noaudit(task, CAP_SYS_NICE);
+}
+
+/* Sync requests only. The caller holds a temporary reference on target. */
+static void yudi_classify(struct binder_transaction *t, struct binder_proc *target,
+			  bool nested)
+{
+	struct yudi_binder_txn *ext = yudi_txn(t);
+	char comm[TASK_COMM_LEN], leader[TASK_COMM_LEN], dest[TASK_COMM_LEN];
+	bool rt = is_rt_policy(READ_ONCE(current->policy));
+	bool prefix;
+
+	get_task_comm(comm, current);
+	ext->tag = yudi_task_tag(comm, &prefix);
+	/* Avoid taking the target task lock on ordinary top-level calls. */
+	if (nested || (rt && str_has_prefix(comm, "RenderThread"))) {
+		get_task_comm(dest, target->tsk);
+		ext->surface = str_has_prefix(dest, "surfaceflinger");
+	}
+	if (rt) {
+		get_task_comm(leader, current->group_leader);
+		ext->named = yudi_named_rt(leader, comm, ext->surface,
+					   prefix && current->pid == current->tgid);
+	}
+	if ((ext->tag & YUDI_UI_MASK) || ext->surface)
+		ext->origin_rt = rt || yudi_rt_allowed(current);
+}
+
+/* Under the sender's inner lock, before either direct or queued dispatch. */
+static void yudi_link_parent(struct binder_transaction *t)
+{
+	struct yudi_binder_txn *ext = yudi_txn(t);
+	struct binder_transaction *parent = t->from_parent;
+
+	ext->surface = ext->surface && ext->origin_rt && parent &&
+		       !(parent->flags & TF_ONE_WAY);
+	if (parent) {
+		const struct yudi_binder_txn *from = yudi_txn(parent);
+
+		/* Copy even a zero tag. Do not propagate through an RT veto. */
+		ext->tag = from->tag;
+		ext->origin_rt = from->origin_rt && from->inherit_rt;
+	}
+}
+
+/* Evaluated once when a synchronous request is installed on the read stack. */
+static bool yudi_should_boost(const struct yudi_binder_txn *ext)
+{
+	bool ui = ext->tag & YUDI_UI_MASK;
+
+	if (!yudi_sched_active() || !(ui || ext->named || ext->surface))
+		return false;
+	if (ui)
+		atomic64_inc(&yudi_chain_hits);
+	if (ext->named)
+		atomic64_inc(&yudi_name_hits);
+	if (ext->surface)
+		atomic64_inc(&yudi_surface_hits);
+	if (!ext->inherit_rt ||
+	    !binder_supported_policy(ext->txn.saved_priority.sched_policy) ||
+	    !(ext->named || ext->surface || (ui && ext->origin_rt))) {
+		atomic64_inc(&yudi_blocked);
+		return false;
+	}
+	return true;
+}
+
+static bool yudi_fifo_one(struct task_struct *task)
+{
+	return READ_ONCE(task->policy) == SCHED_FIFO &&
+	       READ_ONCE(task->normal_prio) == to_kernel_prio(SCHED_FIFO, 1);
+}
+
+/*
+ * Wait for the final ioctl copy to succeed. The normal Binder wakeup,
+ * node minimum and vendor hooks have already run. Only current can reply
+ * on this stack. Leave stronger policies and unsupported classes alone.
+ */
+static void yudi_delivered(struct binder_thread *thread)
+{
+	struct binder_priority floor = {
+		.sched_policy = SCHED_FIFO,
+		.prio = to_kernel_prio(SCHED_FIFO, 1),
+	};
+	struct binder_transaction *t;
+	unsigned int policy = READ_ONCE(current->policy);
+
+	if (!is_fair_policy(policy) &&
+	    !(policy == SCHED_RR && READ_ONCE(current->normal_prio) == floor.prio)) {
+		atomic64_inc(&yudi_preserved);
+		return;
+	}
+	if (!yudi_rt_allowed(current)) {
+		atomic64_inc(&yudi_blocked);
+		return;
+	}
+
+	binder_inner_proc_lock(thread->proc);
+	t = thread->transaction_stack;
+	if (t && t->to_thread == thread && t->need_reply &&
+	    !(t->flags & TF_ONE_WAY) && yudi_txn(t)->inherit_rt &&
+	    !yudi_txn(t)->boosted && yudi_sched_active()) {
+		struct yudi_binder_txn *ext = yudi_txn(t);
+
+		ext->before_boost.sched_policy = current->policy;
+		ext->before_boost.prio = current->normal_prio;
+		ext->reset_on_fork = current->sched_reset_on_fork;
+		atomic64_inc(&yudi_requests);
+		binder_set_priority(current, floor);
+		if (yudi_fifo_one(current)) {
+			yudi_txn(t)->boosted = true;
+			atomic64_inc(&yudi_boosts);
+		}
+	}
+	binder_inner_proc_unlock(thread->proc);
+}
+
+/*
+ * Keep the UI tag, but do not pass a temporary FIFO floor through native
+ * Binder inheritance. A nested receiver must first complete its own read.
+ * Also strip the floor if the feature was switched off during this call.
+ */
+static void yudi_native_priority(struct binder_transaction *t)
+{
+	const struct yudi_binder_txn *parent;
+
+	if (!t->from_parent)
+		return;
+	parent = yudi_txn(t->from_parent);
+	if (parent->boosted && t->priority.sched_policy == SCHED_FIFO &&
+	    t->priority.prio == to_kernel_prio(SCHED_FIFO, 1))
+		t->priority = parent->before_boost;
+}
+
+static void yudi_restore_reply(struct binder_transaction *t)
+{
+	const struct yudi_binder_txn *ext = yudi_txn(t);
+
+	if (ext->boosted && yudi_fifo_one(current))
+		binder_do_set_priority(current, t->saved_priority, false, ext->reset_on_fork);
+	else
+		binder_restore_priority(current, t->saved_priority);
 }
 
 static void binder_transaction_priority(struct task_struct *task,
@@ -790,6 +1072,7 @@ static void binder_transaction_priority(struct task_struct *task,
 	if (skip)
 		return;
 
+	yudi_txn(t)->inherit_rt = inherit_rt;
 	if (!inherit_rt && is_rt_policy(desired_prio.sched_policy)) {
 		desired_prio.prio = NICE_TO_PRIO(0);
 		desired_prio.sched_policy = SCHED_NORMAL;
@@ -3123,6 +3406,7 @@ static void binder_transaction(struct binder_proc *proc,
 	struct binder_thread *target_thread = NULL;
 	struct binder_node *target_node = NULL;
 	struct binder_transaction *in_reply_to = NULL;
+	bool nested = false;
 	struct binder_transaction_log_entry *e;
 	uint32_t return_error = 0;
 	uint32_t return_error_param = 0;
@@ -3293,6 +3577,7 @@ static void binder_transaction(struct binder_proc *proc,
 		if (!(tr->flags & TF_ONE_WAY) && thread->transaction_stack) {
 			struct binder_transaction *tmp;
 
+			nested = true;
 			tmp = thread->transaction_stack;
 			if (tmp->to_thread != thread) {
 				spin_lock(&tmp->lock);
@@ -3331,7 +3616,7 @@ static void binder_transaction(struct binder_proc *proc,
 	trace_android_rvh_binder_transaction(target_proc, proc, thread, tr);
 
 	/* TODO: reuse incoming transaction for reply */
-	t = kzalloc(sizeof(*t), GFP_KERNEL);
+	t = kzalloc(sizeof(struct yudi_binder_txn), GFP_KERNEL);
 	if (t == NULL) {
 		return_error = BR_FAILED_REPLY;
 		return_error_param = -ENOMEM;
@@ -3803,10 +4088,14 @@ static void binder_transaction(struct binder_proc *proc,
 		binder_inner_proc_unlock(target_proc);
 		wake_up_interruptible_sync(&target_thread->wait);
 		trace_android_vh_binder_restore_priority(in_reply_to, current);
-		binder_restore_priority(current, in_reply_to->saved_priority);
+		yudi_restore_reply(in_reply_to);
 		binder_free_transaction(in_reply_to);
 	} else if (!(t->flags & TF_ONE_WAY)) {
+		bool classify = yudi_sched_active();
+
 		BUG_ON(t->buffer->async_transaction != 0);
+		if (classify)
+			yudi_classify(t, target_proc, nested);
 		binder_inner_proc_lock(proc);
 		/*
 		 * Defer the TRANSACTION_COMPLETE, so we don't return to
@@ -3818,6 +4107,9 @@ static void binder_transaction(struct binder_proc *proc,
 		binder_enqueue_deferred_thread_work_ilocked(thread, tcomplete);
 		t->need_reply = 1;
 		t->from_parent = thread->transaction_stack;
+		yudi_native_priority(t);
+		if (classify)
+			yudi_link_parent(t);
 		thread->transaction_stack = t;
 		binder_inner_proc_unlock(proc);
 		return_error = binder_proc_transaction(t,
@@ -3923,7 +4215,7 @@ err_invalid_target_handle:
 	BUG_ON(thread->return_error.cmd != BR_OK);
 	if (in_reply_to) {
 		trace_android_vh_binder_restore_priority(in_reply_to, current);
-		binder_restore_priority(current, in_reply_to->saved_priority);
+		yudi_restore_reply(in_reply_to);
 		thread->return_error.cmd = BR_TRANSACTION_COMPLETE;
 		binder_enqueue_thread_work(thread, &thread->return_error.work);
 		binder_send_failed_reply(in_reply_to, return_error);
@@ -4755,7 +5047,8 @@ static int binder_apply_fd_fixups(struct binder_proc *proc,
 static int binder_thread_read(struct binder_proc *proc,
 			      struct binder_thread *thread,
 			      binder_uintptr_t binder_buffer, size_t size,
-			      binder_size_t *consumed, int non_block)
+			      binder_size_t *consumed, int non_block,
+			      bool *yudi_boost)
 {
 	void __user *buffer = (void __user *)(uintptr_t)binder_buffer;
 	void __user *ptr = buffer + *consumed;
@@ -5170,6 +5463,7 @@ retry:
 			t->to_parent = thread->transaction_stack;
 			t->to_thread = thread;
 			thread->transaction_stack = t;
+			*yudi_boost = yudi_should_boost(yudi_txn(t));
 			binder_inner_proc_unlock(thread->proc);
 		} else {
 			binder_free_transaction(t);
@@ -5371,6 +5665,9 @@ static int binder_thread_release(struct binder_proc *proc,
 	struct binder_transaction *send_reply = NULL;
 	int active_transactions = 0;
 	struct binder_transaction *last_t = NULL;
+	struct binder_priority unwind = {};
+	bool reset_on_fork = true;
+	bool restore = false;
 
 	binder_inner_proc_lock(thread->proc);
 	/*
@@ -5406,6 +5703,13 @@ static int binder_thread_release(struct binder_proc *proc,
 			     (t->to_thread == thread) ? "in" : "out");
 
 		if (t->to_thread == thread) {
+			/* BINDER_THREAD_EXIT can abandon a nested reply stack. */
+			if (yudi_txn(t)->boosted) {
+				restore = true;
+				reset_on_fork = yudi_txn(t)->reset_on_fork;
+			}
+			if (restore)
+				unwind = t->saved_priority;
 			thread->proc->outstanding_txns--;
 			t->to_proc = NULL;
 			t->to_thread = NULL;
@@ -5436,6 +5740,15 @@ static int binder_thread_release(struct binder_proc *proc,
 		wake_up_pollfree(&thread->wait);
 
 	binder_inner_proc_unlock(thread->proc);
+
+	/*
+	 * The last close may run in deferred work. The temporary thread
+	 * reference pins its task. Do not reset a different current task,
+	 * or undo a policy change made since this transaction.
+	 */
+	if (restore && !(READ_ONCE(thread->task->flags) & PF_EXITING) &&
+	    yudi_fifo_one(thread->task))
+		binder_do_set_priority(thread->task, unwind, false, reset_on_fork);
 
 	/*
 	 * This is needed to avoid races between wake_up_pollfree() above and
@@ -5489,6 +5802,7 @@ static int binder_ioctl_write_read(struct file *filp,
 	unsigned int size = _IOC_SIZE(cmd);
 	void __user *ubuf = (void __user *)arg;
 	struct binder_write_read bwr;
+	bool yudi_boost = false;
 
 	if (size != sizeof(struct binder_write_read)) {
 		ret = -EINVAL;
@@ -5521,7 +5835,8 @@ static int binder_ioctl_write_read(struct file *filp,
 		ret = binder_thread_read(proc, thread, bwr.read_buffer,
 					 bwr.read_size,
 					 &bwr.read_consumed,
-					 filp->f_flags & O_NONBLOCK);
+					 filp->f_flags & O_NONBLOCK,
+					 &yudi_boost);
 		trace_binder_read_done(ret);
 		binder_inner_proc_lock(proc);
 		if (!binder_worklist_empty_ilocked(&proc->todo))
@@ -5543,6 +5858,8 @@ static int binder_ioctl_write_read(struct file *filp,
 		ret = -EFAULT;
 		goto out;
 	}
+	if (yudi_boost)
+		yudi_delivered(thread);
 out:
 	return ret;
 }
@@ -6945,6 +7262,13 @@ static int stats_show(struct seq_file *m, void *unused)
 	seq_puts(m, "binder stats:\n");
 
 	print_binder_stats(m, "", &binder_stats);
+	seq_printf(m, "yudi_sched vendor_hooks %u\n", yudi_vendor_policy());
+	seq_printf(m, "yudi_sched %u chain %lld named %lld surface %lld\n",
+		   READ_ONCE(yudi_sched), atomic64_read(&yudi_chain_hits),
+		   atomic64_read(&yudi_name_hits), atomic64_read(&yudi_surface_hits));
+	seq_printf(m, "yudi_sched blocked %lld preserved %lld requests %lld boosts %lld\n",
+		   atomic64_read(&yudi_blocked), atomic64_read(&yudi_preserved),
+		   atomic64_read(&yudi_requests), atomic64_read(&yudi_boosts));
 
 	mutex_lock(&binder_procs_lock);
 	hlist_for_each_entry(proc, &binder_procs, proc_node)

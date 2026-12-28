@@ -132,7 +132,7 @@ EXPORT_SYMBOL(sync_file_get_fence);
  * @a and @b.  @a and @b remain valid, independent sync_file. Returns the
  * new merged sync_file or NULL in case of error.
  */
-static struct sync_file *sync_file_merge(struct sync_file *a,
+static struct sync_file *sync_file_merge(const char *name, struct sync_file *a,
 					 struct sync_file *b)
 {
 	struct sync_file *sync_file;
@@ -148,6 +148,7 @@ static struct sync_file *sync_file_merge(struct sync_file *a,
 		return NULL;
 	}
 	sync_file->fence = fence;
+	strscpy(sync_file->user_name, name, sizeof(sync_file->user_name));
 	return sync_file;
 }
 
@@ -186,14 +187,11 @@ static long sync_file_ioctl_merge(struct sync_file *sync_file,
 	int err;
 	struct sync_file *fence2, *fence3;
 	struct sync_merge_data data;
-	size_t len;
 
 	if (fd < 0)
 		return fd;
 
-	arg += offsetof(typeof(data), fd2);
-	len = sizeof(data) - offsetof(typeof(data), fd2);
-	if (copy_from_user(&data.fd2, (void __user *)arg, len)) {
+	if (copy_from_user(&data, (void __user *)arg, sizeof(data))) {
 		err = -EFAULT;
 		goto err_put_fd;
 	}
@@ -209,14 +207,15 @@ static long sync_file_ioctl_merge(struct sync_file *sync_file,
 		goto err_put_fd;
 	}
 
-	fence3 = sync_file_merge(sync_file, fence2);
+	data.name[sizeof(data.name) - 1] = '\0';
+	fence3 = sync_file_merge(data.name, sync_file, fence2);
 	if (!fence3) {
 		err = -ENOMEM;
 		goto err_put_fence2;
 	}
 
 	data.fence = fd;
-	if (copy_to_user((void __user *)arg, &data.fd2, len)) {
+	if (copy_to_user((void __user *)arg, &data, sizeof(data))) {
 		err = -EFAULT;
 		goto err_put_fence3;
 	}
@@ -239,6 +238,10 @@ err_put_fd:
 static int sync_fill_fence_info(struct dma_fence *fence,
 				 struct sync_fence_info *info)
 {
+	strscpy(info->obj_name, fence->ops->get_timeline_name(fence),
+		sizeof(info->obj_name));
+	strscpy(info->driver_name, fence->ops->get_driver_name(fence),
+		sizeof(info->driver_name));
 	info->status = dma_fence_get_status(fence);
 	while (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags) &&
 	       !test_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags))
@@ -254,15 +257,13 @@ static int sync_fill_fence_info(struct dma_fence *fence,
 static long sync_file_ioctl_fence_info(struct sync_file *sync_file,
 				       unsigned long arg)
 {
+	struct sync_fence_info __user *fences;
 	struct dma_fence_unwrap iter;
 	struct sync_file_info info;
 	unsigned int num_fences;
 	struct dma_fence *fence;
-	size_t len, offset;
 
-	arg += offsetof(typeof(info), status);
-	len = sizeof(info) - offsetof(typeof(info), status);
-	if (copy_from_user(&info.status, (void __user *)arg, len))
+	if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
 		return -EFAULT;
 
 	if (info.flags || info.pad)
@@ -288,30 +289,34 @@ static long sync_file_ioctl_fence_info(struct sync_file *sync_file,
 	if (info.num_fences < num_fences)
 		return -EINVAL;
 
+	fences = u64_to_user_ptr(info.sync_fence_info);
 	num_fences = 0;
-	offset = offsetof(struct sync_fence_info, status);
 	dma_fence_unwrap_for_each(fence, &iter, sync_file->fence) {
-		struct {
-			__s32	status;
-			__u32	flags;
-			__u64	timestamp_ns;
-		} fence_info;
-		struct sync_fence_info *finfo = (void *)&fence_info - offset;
-		int status = sync_fill_fence_info(fence, finfo);
-		u64 dest;
+		struct sync_fence_info finfo = {};
+		int status = sync_fill_fence_info(fence, &finfo);
 
-		/* Don't leak kernel memory to userspace via finfo->flags */
-		finfo->flags = 0;
-		info.status = info.status <= 0 ? info.status : status;
-		dest = info.sync_fence_info + num_fences++ * sizeof(*finfo) + offset;
-		if (copy_to_user(u64_to_user_ptr(dest), &fence_info,
-				 sizeof(fence_info)))
+		if (info.status > 0)
+			info.status = status;
+		if (copy_to_user(&fences[num_fences], &finfo, sizeof(finfo))) {
+			/* An early exit skips the final chain walk. */
+			dma_fence_put(iter.chain);
 			return -EFAULT;
+		}
+		num_fences++;
 	}
 
 no_fences:
+	fence = sync_file->fence;
+	memset(info.name, 0, sizeof(info.name));
+	if (sync_file->user_name[0])
+		strscpy(info.name, sync_file->user_name, sizeof(info.name));
+	else
+		snprintf(info.name, sizeof(info.name), "%s-%s%llu-%lld",
+			 fence->ops->get_driver_name(fence),
+			 fence->ops->get_timeline_name(fence),
+			 fence->context, fence->seqno);
 	info.num_fences = num_fences;
-	if (copy_to_user((void __user *)arg, &info.status, len))
+	if (copy_to_user((void __user *)arg, &info, sizeof(info)))
 		return -EFAULT;
 	return 0;
 }

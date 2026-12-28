@@ -1,0 +1,536 @@
+diff --git a/mm/internal.h b/mm/internal.h
+index 3c297957cea4db4bbfacaa08ced9d2d37fe330e6..6bedac547a7109aa01b453c991b13b3452440b90 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -586,6 +586,9 @@ extern unsigned long  __must_check vm_mmap_pgoff(struct file *, unsigned long,
+         unsigned long, unsigned long,
+         unsigned long, unsigned long);
+ 
++/* Private reclaim path. Only a contended rmap walk is retryable. */
++bool try_to_unmap_file_nowait(struct page *page, bool *contended);
++
+ extern void set_pageblock_order(void);
+ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
+ 					    struct list_head *page_list);
+diff --git a/mm/rmap.c b/mm/rmap.c
+index 5338a8b1d846da2158fa1b2fd6f4ca344c1b9286..04551a71f8808951bc1b5335fa002823af5222ba 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -1830,21 +1830,13 @@ static int page_not_mapped(struct page *page)
+ 	return !page_mapped(page);
+ }
+ 
+-/**
+- * try_to_unmap - try to remove all page table mappings to a page
+- * @page: the page to get unmapped
+- * @flags: action and flags
+- *
+- * Tries to remove all the page table entries which are mapping this
+- * page, used in the pageout path.  Caller must hold the page lock.
+- *
+- * If unmap is successful, return true. Otherwise, false.
+- */
+-bool try_to_unmap(struct page *page, enum ttu_flags flags)
++static bool try_to_unmap_mode(struct page *page, enum ttu_flags flags,
++			      bool *contended)
+ {
+ 	struct rmap_walk_control rwc = {
+ 		.rmap_one = try_to_unmap_one,
+ 		.arg = (void *)flags,
++		.try_lock = !!contended,
+ 		.done = page_not_mapped,
+ 		.anon_lock = page_lock_anon_vma_read,
+ 	};
+@@ -1872,9 +1864,32 @@ bool try_to_unmap(struct page *page, enum ttu_flags flags)
+ 	 * try_to_unmap() may return false when it is about to become true,
+ 	 * if page table locking is skipped: use TTU_SYNC to wait for that.
+ 	 */
++	if (contended)
++		*contended = rwc.contended;
+ 	return !page_mapcount(page);
+ }
+ 
++/**
++ * try_to_unmap - try to remove all page table mappings to a page
++ * @page: the page to get unmapped
++ * @flags: action and flags
++ *
++ * Tries to remove all the page table entries which are mapping this
++ * page, used in the pageout path.  Caller must hold the page lock.
++ *
++ * If unmap is successful, return true. Otherwise, false.
++ */
++bool try_to_unmap(struct page *page, enum ttu_flags flags)
++{
++	return try_to_unmap_mode(page, flags, NULL);
++}
++
++/* vmscan has already split file THPs. Never change anon or migration walks. */
++bool try_to_unmap_file_nowait(struct page *page, bool *contended)
++{
++	return try_to_unmap_mode(page, TTU_BATCH_FLUSH, contended);
++}
++
+ /**
+  * try_to_munlock - try to munlock a page
+  * @page: the page to be munlocked
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index aadfdd1ca1ba48082ffb6175cab6fbe0533de3af..682ad7b4b3c6b62892086fa9972ab04e3b5e715e 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -52,6 +52,9 @@
+ #include <linux/printk.h>
+ #include <linux/dax.h>
+ #include <linux/psi.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/workqueue.h>
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/div64.h>
+@@ -66,6 +69,7 @@
+ 
+ #undef CREATE_TRACE_POINTS
+ #include <trace/hooks/vmscan.h>
++#include <trace/hooks/mm.h>
+ 
+ EXPORT_TRACEPOINT_SYMBOL_GPL(mm_vmscan_direct_reclaim_begin);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(mm_vmscan_direct_reclaim_end);
+@@ -1037,6 +1041,104 @@ void putback_lru_page(struct page *page)
+ 	put_page(page);		/* drop ref from isolate */
+ }
+ 
++/*
++ * Only shrink_inactive_list transfers isolated file pages. No state lives
++ * in page->flags, vendor slots or the public rmap interfaces. Each worker
++ * gets a single retry and never contributes to the caller's synchronous
++ * reclaim progress.
++ */
++#define FILE_RECLAIM_LIMIT 4096UL
++
++struct file_reclaim_ctx {
++	unsigned long deferred;
++	bool worker;
++};
++
++struct file_reclaim_queue {
++	struct workqueue_struct *wq;
++	struct work_struct work;
++	struct list_head pages;
++	pg_data_t *pgdat;
++	unsigned long pending;
++	unsigned long busy;
++	unsigned long peak;
++	u64 handled;
++	u64 reclaimed;
++	u64 rejected;
++};
++
++static struct file_reclaim_queue file_queues[MAX_NUMNODES];
++/* Also serializes work submission with removal of a node's workqueue. */
++static DEFINE_SPINLOCK(file_reclaim_lock);
++static bool async_reclaim = IS_ENABLED(CONFIG_MMU);
++module_param_named(async_reclaim, async_reclaim, bool, 0644);
++MODULE_PARM_DESC(async_reclaim, "Retry contended inactive file pages in a worker");
++
++static bool file_reclaim_enabled(void)
++{
++	/* An existing vendor provider owns the whole trylock protocol. */
++	return IS_ENABLED(CONFIG_MMU) && READ_ONCE(async_reclaim) &&
++	       !trace_android_vh_page_trylock_set_enabled() &&
++	       !trace_android_vh_page_trylock_get_result_enabled() &&
++	       !trace_android_vh_page_trylock_clear_enabled() &&
++	       !trace_android_vh_do_page_trylock_enabled() &&
++	       !trace_android_vh_handle_failed_page_trylock_enabled();
++}
++
++static bool file_reclaim_allowed(struct scan_control *sc, bool file)
++{
++	const gfp_t mask = __GFP_FS | __GFP_IO;
++
++	/* Keep the final synchronous scan available under severe pressure. */
++	return file && sc->priority > 0 && sc->may_unmap &&
++	       !sc->hibernation_mode && !cgroup_reclaim(sc) &&
++	       (sc->gfp_mask & mask) == mask && file_reclaim_enabled();
++}
++
++static bool file_reclaim_candidate(struct page *page)
++{
++	return !PageAnon(page) && !PageSwapBacked(page) && page_mapping(page) &&
++	       page_mapped(page) && !PageDirty(page) && !PageWriteback(page) &&
++	       !PageMlocked(page) && !PageUnevictable(page);
++}
++
++static bool file_reclaim_fits(unsigned long pending, unsigned long busy,
++			      unsigned long nr)
++{
++	return nr && busy <= FILE_RECLAIM_LIMIT &&
++	       pending <= FILE_RECLAIM_LIMIT - busy &&
++	       nr <= FILE_RECLAIM_LIMIT - busy - pending;
++}
++
++/*
++ * The caller passes the isolation reference and must not touch a page
++ * after a successful transfer, even before shrink_page_list returns.
++ */
++static bool file_reclaim_enqueue(pg_data_t *pgdat, struct page *page,
++				 unsigned long nr)
++{
++	struct file_reclaim_queue *q = &file_queues[pgdat->node_id];
++	bool accepted = false;
++
++	spin_lock(&file_reclaim_lock);
++	if (q->wq && file_reclaim_enabled() &&
++	    file_reclaim_fits(q->pending, q->busy, nr)) {
++		list_add_tail(&page->lru, &q->pages);
++		q->pending += nr;
++		q->peak = max(q->peak, q->pending + q->busy);
++		/*
++		 * Pending work covers the addition. Running work can be
++		 * queued again after it has detached its private batch.
++		 */
++		queue_work(q->wq, &q->work);
++		accepted = true;
++	} else {
++		q->rejected += nr;
++	}
++	spin_unlock(&file_reclaim_lock);
++	return accepted;
++}
++
+ enum page_references {
+ 	PAGEREF_RECLAIM,
+ 	PAGEREF_RECLAIM_CLEAN,
+@@ -1045,7 +1147,8 @@ enum page_references {
+ };
+ 
+ static enum page_references page_check_references(struct page *page,
+-						  struct scan_control *sc)
++						  struct scan_control *sc,
++						  bool *contended)
+ {
+ 	int referenced_ptes, referenced_page;
+ 	unsigned long vm_flags;
+@@ -1063,7 +1166,9 @@ static enum page_references page_check_references(struct page *page,
+ 		return ret;
+ 	referenced_ptes = page_referenced(page, 1, sc->target_mem_cgroup,
+ 					  &vm_flags);
+-	referenced_page = TestClearPageReferenced(page);
++	/* Preserve the previous reference for a complete walk on retry. */
++	referenced_page = contended && referenced_ptes == -1 ? 0 :
++			  TestClearPageReferenced(page);
+ 	trace_android_vh_page_trylock_get_result(page, &trylock_fail);
+ 	if (trylock_fail)
+ 		return PAGEREF_KEEP;
+@@ -1075,8 +1180,11 @@ static enum page_references page_check_references(struct page *page,
+ 		return PAGEREF_RECLAIM;
+ 
+ 	/* rmap lock contention: rotate */
+-	if (referenced_ptes == -1)
++	if (referenced_ptes == -1) {
++		if (contended)
++			*contended = true;
+ 		return PAGEREF_KEEP;
++	}
+ 
+ 	if (referenced_ptes) {
+ 		/*
+@@ -1151,7 +1259,8 @@ static unsigned int shrink_page_list(struct list_head *page_list,
+ 				     struct pglist_data *pgdat,
+ 				     struct scan_control *sc,
+ 				     struct reclaim_stat *stat,
+-				     bool ignore_references)
++				     bool ignore_references,
++				     struct file_reclaim_ctx *retry)
+ {
+ 	LIST_HEAD(ret_pages);
+ 	LIST_HEAD(free_pages);
+@@ -1167,6 +1276,7 @@ static unsigned int shrink_page_list(struct list_head *page_list,
+ 		struct page *page;
+ 		enum page_references references = PAGEREF_RECLAIM;
+ 		bool dirty, writeback, may_enter_fs;
++		bool can_retry, defer = false;
+ 		unsigned int nr_pages;
+ 
+ 		cond_resched();
+@@ -1204,6 +1314,12 @@ static unsigned int shrink_page_list(struct list_head *page_list,
+ 		 * is all dirty unqueued pages.
+ 		 */
+ 		page_check_dirty_writeback(page, &dirty, &writeback);
++		/* Also respect filesystem dirty state outside the page flags. */
++		can_retry = retry && !dirty && !writeback &&
++			    file_reclaim_candidate(page);
++		if (retry && retry->worker &&
++		    (!can_retry || !file_reclaim_enabled()))
++			goto keep_locked;
+ 		if (dirty || writeback)
+ 			stat->nr_dirty++;
+ 
+@@ -1301,7 +1417,8 @@ static unsigned int shrink_page_list(struct list_head *page_list,
+ 		}
+ 
+ 		if (!ignore_references)
+-			references = page_check_references(page, sc);
++			references = page_check_references(page, sc,
++						can_retry ? &defer : NULL);
+ 
+ 		switch (references) {
+ 		case PAGEREF_ACTIVATE:
+@@ -1383,13 +1500,25 @@ static unsigned int shrink_page_list(struct list_head *page_list,
+ 		if (page_mapped(page)) {
+ 			enum ttu_flags flags = TTU_BATCH_FLUSH;
+ 			bool was_swapbacked = PageSwapBacked(page);
++			bool contended = false;
++			bool unmapped;
+ 
+ 			if (unlikely(PageTransHuge(page)))
+ 				flags |= TTU_SPLIT_HUGE_PMD;
+ 			if (!ignore_references)
+ 				trace_android_vh_page_trylock_set(page);
+-			if (!try_to_unmap(page, flags)) {
++			if (IS_ENABLED(CONFIG_MMU) && can_retry && !PageTransHuge(page))
++				unmapped = try_to_unmap_file_nowait(page, &contended);
++			else
++				unmapped = try_to_unmap(page, flags);
++			if (!unmapped) {
+ 				stat->nr_unmap_fail += nr_pages;
++				if (contended) {
++					if (references == PAGEREF_RECLAIM_CLEAN)
++						SetPageReferenced(page);
++					defer = true;
++					goto keep_locked;
++				}
+ 				if (!was_swapbacked && PageSwapBacked(page))
+ 					stat->nr_lazyfree_fail += nr_pages;
+ 				goto activate_locked;
+@@ -1573,7 +1702,14 @@ static unsigned int shrink_page_list(struct list_head *page_list,
+ 		 * so that ignore page_trylock_result.
+ 		 */
+ 		trace_android_vh_page_trylock_get_result(page, &page_trylock_result);
++		if (defer && (retry->worker || PageActive(page) ||
++			      !file_reclaim_candidate(page)))
++			defer = false;
+ 		unlock_page(page);
++		if (defer && file_reclaim_enqueue(pgdat, page, nr_pages)) {
++			retry->deferred += nr_pages;
++			continue;
++		}
+ keep:
+ 		list_add(&page->lru, &ret_pages);
+ 		VM_BUG_ON_PAGE(PageLRU(page) || PageUnevictable(page), page);
+@@ -1591,6 +1727,129 @@ static unsigned int shrink_page_list(struct list_head *page_list,
+ 	return nr_reclaimed;
+ }
+ 
++static void file_reclaim_work(struct work_struct *work)
++{
++	struct file_reclaim_queue *q =
++		container_of(work, struct file_reclaim_queue, work);
++	struct scan_control sc = {
++		.gfp_mask = GFP_KERNEL,
++		.priority = DEF_PRIORITY,
++		.may_unmap = 1,
++	};
++	struct file_reclaim_ctx retry = { .worker = true };
++	struct reclaim_stat stat;
++	unsigned long nr, reclaimed = 0;
++	unsigned int noreclaim;
++	bool running;
++	LIST_HEAD(pages);
++
++	/* One work item per node. Never hold the queue lock over reclaim. */
++	spin_lock(&file_reclaim_lock);
++	list_splice_init(&q->pages, &pages);
++	nr = q->pending;
++	q->pending = 0;
++	q->busy = nr;
++	running = q->wq && file_reclaim_enabled();
++	spin_unlock(&file_reclaim_lock);
++
++	/* Submissions before the splice can queue an extra empty run. */
++	if (!nr)
++		return;
++
++	/* A stopped queue returns ownership to the LRU without starting IO. */
++	if (running) {
++		fs_reclaim_acquire(sc.gfp_mask);
++		noreclaim = memalloc_noreclaim_save();
++		set_task_reclaim_state(current, &sc.reclaim_state);
++		reclaimed = shrink_page_list(&pages, q->pgdat, &sc, &stat,
++					     false, &retry);
++		set_task_reclaim_state(current, NULL);
++		memalloc_noreclaim_restore(noreclaim);
++		fs_reclaim_release(sc.gfp_mask);
++	}
++
++	while (!list_empty(&pages)) {
++		struct page *page = lru_to_page(&pages);
++
++		list_del(&page->lru);
++		putback_lru_page(page);
++	}
++	mod_node_page_state(q->pgdat, NR_ISOLATED_FILE, -(long)nr);
++
++	spin_lock(&file_reclaim_lock);
++	q->busy = 0;
++	q->handled += nr;
++	q->reclaimed += reclaimed;
++	spin_unlock(&file_reclaim_lock);
++}
++
++static void file_reclaim_start(pg_data_t *pgdat)
++{
++	struct file_reclaim_queue *q = &file_queues[pgdat->node_id];
++	struct workqueue_struct *wq;
++
++	if (!IS_ENABLED(CONFIG_MMU))
++		return;
++	wq = alloc_workqueue("kshrink_lruvecd%d", WQ_UNBOUND | WQ_MEM_RECLAIM,
++			     1, pgdat->node_id);
++	if (!wq) {
++		pr_warn("No file reclaim worker on node %d\n", pgdat->node_id);
++		return;
++	}
++
++	INIT_WORK(&q->work, file_reclaim_work);
++	INIT_LIST_HEAD(&q->pages);
++	spin_lock(&file_reclaim_lock);
++	q->pgdat = pgdat;
++	WRITE_ONCE(q->wq, wq);
++	spin_unlock(&file_reclaim_lock);
++}
++
++static void file_reclaim_stop(int nid)
++{
++	struct file_reclaim_queue *q = &file_queues[nid];
++	struct workqueue_struct *wq;
++
++	spin_lock(&file_reclaim_lock);
++	wq = q->wq;
++	WRITE_ONCE(q->wq, NULL);
++	spin_unlock(&file_reclaim_lock);
++
++	/* No new submission can race destruction. Drain instead of cancel. */
++	if (wq)
++		destroy_workqueue(wq);
++}
++
++static int __maybe_unused file_reclaim_show(struct seq_file *m, void *unused)
++{
++	int nid;
++
++	seq_printf(m, "enabled %u\nprovider_allowed %u\n",
++		   READ_ONCE(async_reclaim), file_reclaim_enabled());
++	for_each_possible_node(nid) {
++		struct file_reclaim_queue *q = &file_queues[nid];
++		unsigned long pending, busy, peak;
++		u64 handled, reclaimed, rejected;
++		bool online;
++
++		spin_lock(&file_reclaim_lock);
++		online = !!q->wq;
++		pending = q->pending;
++		busy = q->busy;
++		peak = q->peak;
++		handled = q->handled;
++		reclaimed = q->reclaimed;
++		rejected = q->rejected;
++		spin_unlock(&file_reclaim_lock);
++
++		seq_printf(m, "node %d online %u limit %lu pending %lu busy %lu peak %lu",
++			   nid, online, FILE_RECLAIM_LIMIT, pending, busy, peak);
++		seq_printf(m, " handled %llu reclaimed %llu rejected %llu\n",
++			   handled, reclaimed, rejected);
++	}
++	return 0;
++}
++
+ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
+ 					    struct list_head *page_list)
+ {
+@@ -1613,7 +1872,7 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
+ 	}
+ 
+ 	nr_reclaimed = shrink_page_list(&clean_pages, zone->zone_pgdat, &sc,
+-					&stat, true);
++					&stat, true, NULL);
+ 	list_splice(&clean_pages, page_list);
+ 	mod_node_page_state(zone->zone_pgdat, NR_ISOLATED_FILE,
+ 			    -(long)nr_reclaimed);
+@@ -2022,6 +2281,8 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 	unsigned int nr_reclaimed = 0;
+ 	unsigned long nr_taken;
+ 	struct reclaim_stat stat;
++	struct file_reclaim_ctx retry = {};
++	struct file_reclaim_ctx *ctx = NULL;
+ 	bool file = is_file_lru(lru);
+ 	enum vm_event_item item;
+ 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+@@ -2059,14 +2320,19 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 	if (nr_taken == 0)
+ 		return 0;
+ 
+-	nr_reclaimed = shrink_page_list(&page_list, pgdat, sc, &stat, false);
++	if (file_reclaim_allowed(sc, file) &&
++	    READ_ONCE(file_queues[pgdat->node_id].wq))
++		ctx = &retry;
++	nr_reclaimed = shrink_page_list(&page_list, pgdat, sc, &stat, false, ctx);
+ 	trace_android_vh_handle_failed_page_trylock(&page_list);
+ 
+ 	spin_lock_irq(&pgdat->lru_lock);
+ 
+ 	move_pages_to_lru(lruvec, &page_list);
+ 
+-	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, -nr_taken);
++	/* The worker owns the rest of the isolation charge. */
++	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file,
++			      -(long)(nr_taken - retry.deferred));
+ 	lru_note_cost(lruvec, file, stat.nr_pageout);
+ 	item = current_is_kswapd() ? PGSTEAL_KSWAPD : PGSTEAL_DIRECT;
+ 	if (!cgroup_reclaim(sc))
+@@ -2247,7 +2513,7 @@ unsigned long reclaim_pages(struct list_head *page_list)
+ 
+ 		nr_reclaimed += shrink_page_list(&node_page_list,
+ 						NODE_DATA(nid),
+-						&sc, &dummy_stat, false);
++						&sc, &dummy_stat, false, NULL);
+ 		while (!list_empty(&node_page_list)) {
+ 			page = lru_to_page(&node_page_list);
+ 			list_del(&page->lru);
+@@ -2260,7 +2526,7 @@ unsigned long reclaim_pages(struct list_head *page_list)
+ 	if (!list_empty(&node_page_list)) {
+ 		nr_reclaimed += shrink_page_list(&node_page_list,
+ 						NODE_DATA(nid),
+-						&sc, &dummy_stat, false);
++						&sc, &dummy_stat, false, NULL);
+ 		while (!list_empty(&node_page_list)) {
+ 			page = lru_to_page(&node_page_list);
+ 			list_del(&page->lru);
+@@ -4384,6 +4650,8 @@ int kswapd_run(int nid)
+ 		}
+ 	}
+ 
++	file_reclaim_start(pgdat);
++
+ 	/* Compression is optional. Keep the original kswapd result. */
+ 	if (kfifo_alloc(&kc->kcompress_fifo,
+ 			KCOMPRESS_FIFO_SIZE * sizeof(struct page *), GFP_KERNEL)) {
+@@ -4421,6 +4689,8 @@ void kswapd_stop(int nid)
+ 		pgdat->kswapd = NULL;
+ 	}
+ 
++	file_reclaim_stop(nid);
++
+ 	if (kcompress_data[nid].kcompressd) {
+ 		kthread_stop(kcompress_data[nid].kcompressd);
+ 		kcompress_data[nid].kcompressd = NULL;
+@@ -4435,6 +4705,9 @@ static int __init kswapd_init(void)
+ 	swap_setup();
+ 	for_each_node_state(nid, N_MEMORY)
+  		kswapd_run(nid);
++	if (IS_ENABLED(CONFIG_MMU) && IS_ENABLED(CONFIG_PROC_FS) &&
++	    !proc_create_single("yudi_async_reclaim", 0444, NULL, file_reclaim_show))
++		pr_warn("Could not create /proc/yudi_async_reclaim\n");
+ 	return 0;
+ }
+ 

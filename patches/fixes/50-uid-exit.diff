@@ -1,0 +1,489 @@
+diff --git a/drivers/misc/uid_sys_stats.c b/drivers/misc/uid_sys_stats.c
+--- a/drivers/misc/uid_sys_stats.c
++++ b/drivers/misc/uid_sys_stats.c
+@@ -19,8 +19,8 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/list.h>
+-#include <linux/llist.h>
+ #include <linux/mm.h>
++#include <linux/mutex.h>
+ #include <linux/proc_fs.h>
+ #include <linux/profile.h>
+ #include <linux/rtmutex.h>
+@@ -32,7 +32,13 @@
+ #define UID_HASH_BITS	10
+ #define UID_HASH_NUMS	(1 << UID_HASH_BITS)
+ DECLARE_HASHTABLE(hash_table, UID_HASH_BITS);
+-/* uid_lock[bkt] ensure consistency of hash_table[bkt] */
++/*
++ * Proc operations take proc_lock before uid_lock. Only proc operations
++ * remove entries. An exit only needs uid_lock and may insert at the head.
++ * This lets readers drop uid_lock during the task walk without losing
++ * their current entry, deletion boundary or foreground/background state.
++ */
++static struct mutex proc_lock[UID_HASH_NUMS];
+ static struct rt_mutex uid_lock[UID_HASH_NUMS];
+ 
+ #define for_each_bkt(bkt) \
+@@ -64,17 +70,9 @@
+ #define UID_STATE_DEAD_TASKS	3
+ #define UID_STATE_SIZE		4
+ 
+-#define MAX_TASK_COMM_LEN 256
+-
+-struct task_entry {
+-	char comm[MAX_TASK_COMM_LEN];
+-	pid_t pid;
+-	struct io_stats io[UID_STATE_SIZE];
+-	struct hlist_node hash;
+-};
+-
+ struct uid_entry {
+ 	uid_t uid;
++	u64 exit_seq;
+ 	u64 utime;
+ 	u64 stime;
+ 	int state;
+@@ -87,8 +85,10 @@
+ 	int i;
+ 
+ 	hash_init(hash_table);
+-	for (i = 0; i < UID_HASH_NUMS; i++)
++	for (i = 0; i < UID_HASH_NUMS; i++) {
++		mutex_init(&proc_lock[i]);
+ 		rt_mutex_init(&uid_lock[i]);
++	}
+ }
+ 
+ static inline int uid_to_bkt(uid_t uid)
+@@ -96,11 +96,6 @@
+ 	return hash_min(uid, HASH_BITS(hash_table));
+ }
+ 
+-static inline int trylock_uid(uid_t uid)
+-{
+-	return rt_mutex_trylock(&uid_lock[uid_to_bkt(uid)]);
+-}
+-
+ static inline void lock_uid(uid_t uid)
+ {
+ 	rt_mutex_lock(&uid_lock[uid_to_bkt(uid)]);
+@@ -111,22 +106,24 @@
+ 	rt_mutex_unlock(&uid_lock[uid_to_bkt(uid)]);
+ }
+ 
+-static inline void lock_uid_by_bkt(u32 bkt)
+-{
++static void lock_proc_bucket(u32 bkt)
++{
++	mutex_lock(&proc_lock[bkt]);
+ 	rt_mutex_lock(&uid_lock[bkt]);
+ }
+ 
+-static inline void unlock_uid_by_bkt(u32 bkt)
++static void unlock_proc_bucket(u32 bkt)
+ {
+ 	rt_mutex_unlock(&uid_lock[bkt]);
++	mutex_unlock(&proc_lock[bkt]);
+ }
+ 
+ static u64 compute_write_bytes(struct task_io_accounting *ioac)
+ {
+-	if (ioac->write_bytes <= ioac->cancelled_write_bytes)
+-		return 0;
+-
+-	return ioac->write_bytes - ioac->cancelled_write_bytes;
++	u64 written = READ_ONCE(ioac->write_bytes);
++	u64 cancelled = READ_ONCE(ioac->cancelled_write_bytes);
++
++	return written > cancelled ? written - cancelled : 0;
+ }
+ 
+ static void compute_io_bucket_stats(struct io_stats *io_bucket,
+@@ -192,31 +189,66 @@
+ 	return uid_entry;
+ }
+ 
+-static void calc_uid_cputime(struct uid_entry *uid_entry,
+-			u64 *total_utime, u64 *total_stime)
+-{
+-	struct user_namespace *user_ns = current_user_ns();
++static void add_task_io(struct io_stats *io, struct task_struct *task)
++{
++	io->read_bytes += READ_ONCE(task->ioac.read_bytes);
++	io->write_bytes += compute_write_bytes(&task->ioac);
++	io->rchar += READ_ONCE(task->ioac.rchar);
++	io->wchar += READ_ONCE(task->ioac.wchar);
++	io->fsync += READ_ONCE(task->ioac.syscfs);
++}
++
++/* The proc tables have one global key space, including on container hosts. */
++static uid_t stats_uid(struct task_struct *task)
++{
++	return from_kuid_munged(&init_user_ns, task_uid(task));
++}
++
++struct uid_sample {
++	u64 utime;
++	u64 stime;
++	struct io_stats io;
++};
++
++/* Called with both locks held. Never take a sleeping lock under RCU. */
++static void sample_live_tasks(struct uid_entry *entry, struct uid_sample *sample,
++			      bool cpu)
++{
+ 	struct task_struct *p, *t;
+ 	u64 utime, stime;
+-	uid_t uid;
+-
++	u64 seq = entry->exit_seq;
++	uid_t uid = entry->uid;
++	bool retry = false;
++
++	/*
++	 * An exit between our live test and the totals snapshot could otherwise
++	 * be counted twice or missed entirely. Discard a racing sample, then
++	 * keep the PI lock for just this UID's second walk to bound retries.
++	 */
++	unlock_uid(uid);
++again:
++	memset(sample, 0, sizeof(*sample));
+ 	rcu_read_lock();
+-	for_each_process(p) {
+-		uid = from_kuid_munged(user_ns, task_uid(p));
+-
+-		if (uid != uid_entry->uid)
++	for_each_process_thread(p, t) {
++		if (stats_uid(t) != uid || task_uid_accounted(t))
+ 			continue;
+-
+-		for_each_thread(p, t) {
+-			/* avoid double accounting of dying threads */
+-			if (!(t->flags & PF_EXITING)) {
+-				task_cputime_adjusted(t, &utime, &stime);
+-				*total_utime += utime;
+-				*total_stime += stime;
+-			}
++		if (cpu) {
++			task_cputime_adjusted(t, &utime, &stime);
++			sample->utime += utime;
++			sample->stime += stime;
++		} else {
++			add_task_io(&sample->io, t);
+ 		}
+ 	}
+ 	rcu_read_unlock();
++
++	if (!retry) {
++		lock_uid(uid);
++		if (seq != entry->exit_seq) {
++			retry = true;
++			goto again;
++		}
++	}
+ }
+ 
+ static int uid_cputime_show(struct seq_file *m, void *v)
+@@ -225,16 +257,16 @@
+ 	u32 bkt;
+ 
+ 	for_each_bkt(bkt) {
+-		lock_uid_by_bkt(bkt);
++		lock_proc_bucket(bkt);
+ 		for_each_uid_entry(uid_entry, bkt) {
+-			u64 total_utime = uid_entry->utime;
+-			u64 total_stime = uid_entry->stime;
+-
+-			calc_uid_cputime(uid_entry, &total_utime, &total_stime);
++			struct uid_sample sample;
++
++			sample_live_tasks(uid_entry, &sample, true);
+ 			seq_printf(m, "%d: %llu %llu\n", uid_entry->uid,
+-				ktime_to_us(total_utime), ktime_to_us(total_stime));
++				   ktime_to_us(uid_entry->utime + sample.utime),
++				   ktime_to_us(uid_entry->stime + sample.stime));
+ 		}
+-		unlock_uid_by_bkt(bkt);
++		unlock_proc_bucket(bkt);
+ 	}
+ 
+ 	return 0;
+@@ -287,14 +319,14 @@
+ 		struct hlist_node *tmp;
+ 		u32 bkt = uid_to_bkt((uid_t)uid_start);
+ 
+-		lock_uid(uid_start);
++		lock_proc_bucket(bkt);
+ 		for_each_uid_entry_safe(uid_entry, tmp, bkt) {
+ 			if (uid_start == uid_entry->uid) {
+ 				hash_del(&uid_entry->hash);
+ 				kfree(uid_entry);
+ 			}
+ 		}
+-		unlock_uid(uid_start);
++		unlock_proc_bucket(bkt);
+ 	}
+ 
+ 	return count;
+@@ -306,61 +338,14 @@
+ 	.proc_write	= uid_remove_write,
+ };
+ 
+-static void __add_uid_io_stats(struct uid_entry *uid_entry,
+-			struct task_io_accounting *ioac, int slot)
+-{
+-	struct io_stats *io_slot = &uid_entry->io[slot];
+-
+-	io_slot->read_bytes += ioac->read_bytes;
+-	io_slot->write_bytes += compute_write_bytes(ioac);
+-	io_slot->rchar += ioac->rchar;
+-	io_slot->wchar += ioac->wchar;
+-	io_slot->fsync += ioac->syscfs;
+-}
+-
+-static void add_uid_io_stats(struct uid_entry *uid_entry,
+-			struct task_struct *task, int slot)
+-{
+-	struct task_entry *task_entry __maybe_unused;
+-
+-	/* avoid double accounting of dying threads */
+-	if (slot != UID_STATE_DEAD_TASKS && (task->flags & PF_EXITING))
+-		return;
+-
+-	__add_uid_io_stats(uid_entry, &task->ioac, slot);
+-}
+-
+ static void update_io_stats_uid(struct uid_entry *uid_entry)
+ {
+-	struct user_namespace *user_ns = current_user_ns();
+-	struct task_struct *p, *t;
+-	struct io_stats io;
+-
+-	memset(&io, 0, sizeof(struct io_stats));
+-
+-	rcu_read_lock();
+-	for_each_process(p) {
+-		uid_t uid = from_kuid_munged(user_ns, task_uid(p));
+-
+-		if (uid != uid_entry->uid)
+-			continue;
+-
+-		for_each_thread(p, t) {
+-			/* avoid double accounting of dying threads */
+-			if (!(t->flags & PF_EXITING)) {
+-				io.read_bytes += t->ioac.read_bytes;
+-				io.write_bytes += compute_write_bytes(&t->ioac);
+-				io.rchar += t->ioac.rchar;
+-				io.wchar += t->ioac.wchar;
+-				io.fsync += t->ioac.syscfs;
+-			}
+-		}
+-	}
+-	rcu_read_unlock();
+-
+-	compute_io_bucket_stats(&uid_entry->io[uid_entry->state], &io,
+-					&uid_entry->io[UID_STATE_TOTAL_LAST],
+-					&uid_entry->io[UID_STATE_DEAD_TASKS]);
++	struct uid_sample sample;
++
++	sample_live_tasks(uid_entry, &sample, false);
++	compute_io_bucket_stats(&uid_entry->io[uid_entry->state], &sample.io,
++				&uid_entry->io[UID_STATE_TOTAL_LAST],
++				&uid_entry->io[UID_STATE_DEAD_TASKS]);
+ }
+ 
+ static int uid_io_show(struct seq_file *m, void *v)
+@@ -370,7 +355,7 @@
+ 	u32 bkt;
+ 
+ 	for_each_bkt(bkt) {
+-		lock_uid_by_bkt(bkt);
++		lock_proc_bucket(bkt);
+ 		for_each_uid_entry(uid_entry, bkt) {
+ 
+ 			update_io_stats_uid(uid_entry);
+@@ -388,7 +373,7 @@
+ 				uid_entry->io[UID_STATE_FOREGROUND].fsync,
+ 				uid_entry->io[UID_STATE_BACKGROUND].fsync);
+ 		}
+-		unlock_uid_by_bkt(bkt);
++		unlock_proc_bucket(bkt);
+ 	}
+ 
+ 	return 0;
+@@ -434,21 +419,21 @@
+ 	if (state != UID_STATE_BACKGROUND && state != UID_STATE_FOREGROUND)
+ 		return -EINVAL;
+ 
+-	lock_uid(uid);
++	lock_proc_bucket(uid_to_bkt(uid));
+ 	uid_entry = find_or_register_uid(uid);
+ 	if (!uid_entry) {
+-		unlock_uid(uid);
++		unlock_proc_bucket(uid_to_bkt(uid));
+ 		return -EINVAL;
+ 	}
+ 
+ 	if (uid_entry->state == state) {
+-		unlock_uid(uid);
++		unlock_proc_bucket(uid_to_bkt(uid));
+ 		return count;
+ 	}
+ 
+ 	update_io_stats_uid(uid_entry);
+ 	uid_entry->state = state;
+-	unlock_uid(uid);
++	unlock_proc_bucket(uid_to_bkt(uid));
+ 
+ 	return count;
+ }
+@@ -459,85 +444,40 @@
+ 	.proc_write	= uid_procstat_write,
+ };
+ 
+-struct update_stats_work {
+-	uid_t uid;
+-	struct task_io_accounting ioac;
+-	u64 utime;
+-	u64 stime;
+-	struct llist_node node;
+-};
+-
+-static LLIST_HEAD(work_usw);
+-
+-static void update_stats_workfn(struct work_struct *work)
+-{
+-	struct update_stats_work *usw, *t;
+-	struct uid_entry *uid_entry;
+-	struct task_entry *task_entry __maybe_unused;
+-	struct llist_node *node;
+-
+-	node = llist_del_all(&work_usw);
+-	llist_for_each_entry_safe(usw, t, node, node) {
+-		lock_uid(usw->uid);
+-		uid_entry = find_uid_entry(usw->uid);
+-		if (!uid_entry)
+-			goto next;
+-
+-		uid_entry->utime += usw->utime;
+-		uid_entry->stime += usw->stime;
+-
+-		__add_uid_io_stats(uid_entry, &usw->ioac, UID_STATE_DEAD_TASKS);
+-next:
+-		unlock_uid(usw->uid);
+-		kfree(usw);
+-	}
+-
+-}
+-static DECLARE_WORK(update_stats_work, update_stats_workfn);
+-
++/*
++ * PROFILE_TASK_EXIT is a blocking notifier and runs before PF_EXITING.
++ * Publish the totals, task marker and sequence as a single transaction.
++ * No deferred work can cross a UID removal or a procstat state switch.
++ */
+ static int process_notifier(struct notifier_block *self,
+-			unsigned long cmd, void *v)
++			    unsigned long cmd, void *v)
+ {
+ 	struct task_struct *task = v;
+-	struct uid_entry *uid_entry;
++	struct uid_entry *entry;
+ 	u64 utime, stime;
+ 	uid_t uid;
+ 
+ 	if (!task)
+ 		return NOTIFY_OK;
+ 
+-	uid = from_kuid_munged(current_user_ns(), task_uid(task));
+-	if (!trylock_uid(uid)) {
+-		struct update_stats_work *usw;
+-
+-		usw = kmalloc(sizeof(struct update_stats_work), GFP_KERNEL);
+-		if (usw) {
+-			usw->uid = uid;
+-			/*
+-			 * Copy task->ioac since task might be destroyed before
+-			 * the work is later performed.
+-			 */
+-			usw->ioac = task->ioac;
+-			task_cputime_adjusted(task, &usw->utime, &usw->stime);
+-			llist_add(&usw->node, &work_usw);
+-			schedule_work(&update_stats_work);
+-		}
+-		return NOTIFY_OK;
+-	}
+-
+-	uid_entry = find_or_register_uid(uid);
+-	if (!uid_entry) {
+-		pr_err("%s: failed to find uid %d\n", __func__, uid);
+-		goto exit;
++	uid = stats_uid(task);
++	lock_uid(uid);
++	if (task_uid_accounted(task))
++		goto out;
++
++	entry = find_or_register_uid(uid);
++	if (!entry) {
++		pr_err_ratelimited("%s: failed to register uid %u\n", __func__, uid);
++		goto out;
+ 	}
+ 
+ 	task_cputime_adjusted(task, &utime, &stime);
+-	uid_entry->utime += utime;
+-	uid_entry->stime += stime;
+-
+-	add_uid_io_stats(uid_entry, task, UID_STATE_DEAD_TASKS);
+-
+-exit:
++	entry->utime += utime;
++	entry->stime += stime;
++	add_task_io(&entry->io[UID_STATE_DEAD_TASKS], task);
++	task_set_uid_accounted(task);
++	entry->exit_seq++;
++out:
+ 	unlock_uid(uid);
+ 	return NOTIFY_OK;
+ }
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1655,6 +1655,10 @@
+ #define PFA_SPEC_IB_FORCE_DISABLE	6	/* Indirect branch speculation permanently restricted */
+ #define PFA_SPEC_SSB_NOEXEC		7	/* Speculative Store Bypass clear on execve() */
+ 
++#ifdef CONFIG_UID_SYS_STATS
++#define PFA_UID_ACCOUNTED		8	/* Exit stats transferred to UID totals */
++#endif
++
+ #define TASK_PFA_TEST(name, func)					\
+ 	static inline bool task_##func(struct task_struct *p)		\
+ 	{ return test_bit(PFA_##name, &p->atomic_flags); }
+@@ -1666,6 +1670,12 @@
+ #define TASK_PFA_CLEAR(name, func)					\
+ 	static inline void task_clear_##func(struct task_struct *p)	\
+ 	{ clear_bit(PFA_##name, &p->atomic_flags); }
++
++#ifdef CONFIG_UID_SYS_STATS
++TASK_PFA_TEST(UID_ACCOUNTED, uid_accounted)
++TASK_PFA_SET(UID_ACCOUNTED, uid_accounted)
++TASK_PFA_CLEAR(UID_ACCOUNTED, uid_accounted)
++#endif
+ 
+ TASK_PFA_TEST(NO_NEW_PRIVS, no_new_privs)
+ TASK_PFA_SET(NO_NEW_PRIVS, no_new_privs)
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -2092,6 +2092,9 @@
+ 	p = dup_task_struct(current, node);
+ 	if (!p)
+ 		goto fork_out;
++#ifdef CONFIG_UID_SYS_STATS
++	task_clear_uid_accounted(p);
++#endif
+ 	if (args->io_thread) {
+ 		/*
+ 		 * Mark us an IO worker, and block any signal that isn't

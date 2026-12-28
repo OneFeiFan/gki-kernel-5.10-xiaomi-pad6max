@@ -915,9 +915,12 @@ static void ufshpb_map_req_compl_fn(struct request *req, blk_status_t error)
 	srgn = hpb->rgn_tbl[map_req->rb.rgn_idx].srgn_tbl +
 		map_req->rb.srgn_idx;
 
-	ufshpb_clear_dirty_bitmap(hpb, srgn);
 	spin_lock_irqsave(&hpb->rgn_state_lock, flags);
-	ufshpb_activate_subregion(hpb, srgn);
+	if (error || scsi_req(req)->result || scsi_req(req)->resid_len ||
+	    ufshpb_clear_dirty_bitmap(hpb, srgn))
+		srgn->srgn_state = HPB_SRGN_INVALID;
+	else
+		ufshpb_activate_subregion(hpb, srgn);
 	spin_unlock_irqrestore(&hpb->rgn_state_lock, flags);
 
 	ufshpb_put_map_req(map_req->hpb, map_req);
@@ -971,32 +974,37 @@ static int ufshpb_execute_map_req(struct ufshpb_lu *hpb,
 	struct request_queue *q;
 	struct request *req;
 	struct scsi_request *rq;
-	int mem_size = hpb->srgn_mem_size;
-	int ret = 0;
-	int i;
+	unsigned int mem_size = last ? hpb->last_srgn_entries * HPB_ENTRY_SIZE :
+				      hpb->srgn_mem_size;
+	unsigned int left = mem_size;
+	int ret, i;
 
 	q = hpb->sdev_ufs_lu->request_queue;
-	for (i = 0; i < hpb->pages_per_srgn; i++) {
+	for (i = 0; i < hpb->pages_per_srgn && left; i++) {
+		unsigned int len = min_t(unsigned int, left, PAGE_SIZE);
+
 		ret = bio_add_pc_page(q, map_req->bio, map_req->rb.mctx->m_page[i],
-				      PAGE_SIZE, 0);
-		if (ret != PAGE_SIZE) {
+				      len, 0);
+		if (ret != len) {
 			dev_err(&hpb->sdev_ufs_lu->sdev_dev,
 				   "bio_add_pc_page fail %d - %d\n",
 				   map_req->rb.rgn_idx, map_req->rb.srgn_idx);
-			return ret;
+			return -EIO;
 		}
+		left -= len;
 	}
+	if (left || !mem_size)
+		return -EINVAL;
 
 	req = map_req->req;
 
-	blk_rq_append_bio(req, &map_req->bio);
+	ret = blk_rq_append_bio(req, &map_req->bio);
+	if (ret)
+		return ret;
 
 	req->end_io_data = map_req;
 
 	rq = scsi_req(req);
-
-	if (unlikely(last))
-		mem_size = hpb->last_srgn_entries * HPB_ENTRY_SIZE;
 
 	ufshpb_set_read_buf_cmd(rq->cmd, map_req->rb.rgn_idx,
 				map_req->rb.srgn_idx, mem_size);

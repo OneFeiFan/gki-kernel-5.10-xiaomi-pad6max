@@ -1,0 +1,17 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2975,8 +2975,12 @@
+ 	if (anon_min || clean_min || clean_low) {
+ 		bool empty = true;
+ 
++		/* Match the loop below. An active anon target alone cannot start it. */
+ 		for_each_evictable_lru(lru) {
+-			if (nr[lru]) {
++			if (lru == LRU_ACTIVE_ANON)
++				continue;
++			/* A protection floor can assign a target to an empty list. */
++			if (nr[lru] && lruvec_lru_size(lruvec, lru, sc->reclaim_idx)) {
+ 				empty = false;
+ 				break;
+ 			}

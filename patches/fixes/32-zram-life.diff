@@ -1,0 +1,129 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -1214,22 +1214,12 @@
+ 
+ static void free_pages_life(struct zram_pages_life *pl)
+ {
+-	if (!pl || !pl->time_nr)
++	if (!pl)
+ 		return;
+ 
+-	pl->time_nr = 0;
+-	if (pl->time_list) {
+-		kfree(pl->time_list);
+-		pl->time_list = NULL;
+-	}
+-	if (pl->time_list) {
+-		kfree(pl->lifes);
+-		pl->lifes = NULL;
+-	}
+-	if (pl) {
+-		kfree(pl);
+-		pl = NULL;
+-	}
++	kfree(pl->time_list);
++	kfree(pl->lifes);
++	kfree(pl);
+ }
+ 
+ static struct zram_pages_life *init_pages_life(void)
+@@ -1838,10 +1828,10 @@
+ 	if (!init_done(zram))
+ 		goto out;
+ 
+-	pl = rcu_dereference(zram->pages_life);
+-	if (pl) {
++	pl = rcu_dereference_protected(zram->pages_life,
++				       lockdep_is_held(&zram->init_lock));
++	if (pl)
+ 		ret = print_time_list(pl, buf);
+-	}
+ out:
+ 	up_read(&zram->init_lock);
+ 	return ret;
+@@ -1852,9 +1842,18 @@
+ 	free_pages_life(pl);
+ }
+ 
+-static int renew_pages_life(struct zram *zram, unsigned int *time_list, unsigned int time_nr)
+-{
+-	struct zram_pages_life *pl_old = zram->pages_life;
++static void replace_pages_life(struct zram *zram, struct zram_pages_life *pl)
++{
++	struct zram_pages_life *old;
++
++	old = rcu_replace_pointer(zram->pages_life, pl,
++				  lockdep_is_held(&zram->init_lock));
++	if (old)
++		call_rcu(&old->rcu, clean_pages_life);
++}
++
++static int renew_pages_life(struct zram *zram, const int *time_list, unsigned int time_nr)
++{
+ 	struct zram_pages_life *pl_new = NULL;
+ 
+ 	if (!time_nr || !time_list) {
+@@ -1878,13 +1877,8 @@
+ 	}
+ 
+ 	memcpy(pl_new->time_list, time_list, sizeof(*pl_new->time_list)*time_nr);
+-	rcu_assign_pointer(zram->pages_life, pl_new);
+-	if (pl_old) {
+-		call_rcu(&pl_old->rcu, clean_pages_life);
+-		pl_old = NULL;
+-	}
+-
+-	return time_nr;
++	replace_pages_life(zram, pl_new);
++	return 0;
+ }
+ 
+ static ssize_t time_list_store(struct device *dev,
+@@ -1922,12 +1916,10 @@
+ 		time_list[i] = time;
+ 	}
+ 
+-	down_read(&zram->init_lock);
+-	if (!init_done(zram))
+-		goto out;
+-	ret = renew_pages_life(zram, time_list, time_nr);
+-out:
+-	up_read(&zram->init_lock);
++	down_write(&zram->init_lock);
++	if (init_done(zram))
++		ret = renew_pages_life(zram, time_list, time_nr);
++	up_write(&zram->init_lock);
+ free_time:
+ 	kfree(time_list);
+ free_arg_buf:
+@@ -1993,6 +1985,9 @@
+ 	for (index = 0; index < num_pages; index++)
+ 		zram_free_page(zram, index);
+ 
++#ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
++	replace_pages_life(zram, NULL);
++#endif
+ 	zs_destroy_pool(zram->mem_pool);
+ 	vfree(zram->table);
+ }
+@@ -2013,7 +2008,7 @@
+ 	}
+ 
+ #ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
+-	rcu_assign_pointer(zram->pages_life, init_pages_life());
++	replace_pages_life(zram, init_pages_life());
+ #endif
+ 
+ 	if (!huge_class_size)
+@@ -2616,10 +2611,6 @@
+ 	set_capacity(zram->disk, 0);
+ 	part_stat_set_all(&zram->disk->part0, 0);
+ 
+-#ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
+-	free_pages_life(zram->pages_life);
+-#endif
+-
+ 	/* I/O operation under all of CPU are done so let's free */
+ 	zram_meta_free(zram, disksize);
+ 	memset(&zram->stats, 0, sizeof(zram->stats));

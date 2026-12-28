@@ -10,3 +10,4 @@
 | [system-state-2026-11-01.md](system-state-2026-11-01.md) | 设备、系统和内核项目的状态快照 |
 | [gpu-2026-10-29.md](gpu-2026-10-29.md) | GPU 和显示驱动的现状 |
 | [handoff-2026-10-31.md](handoff-2026-10-31.md) | 2026-10-31 补丁整理的交接记录，文中编号是当时的旧编号 |
+| [reproducible-builds-2026-12-26.md](reproducible-builds-2026-12-26.md) | 普通 Android r17 的 Build ID 差异和 FKI pre.2 的路径验证 |

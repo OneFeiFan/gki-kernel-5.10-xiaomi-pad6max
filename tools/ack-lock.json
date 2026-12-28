@@ -1,0 +1,47 @@
+[
+  {
+    "path": "build",
+    "repo": "kernel/build",
+    "commit": "dbfab7e0de2e04316b526ef938b1140d7a5fd40d",
+    "tree": "bded169b631594b8ac5fb5cbac57d4838d796c3d",
+    "tree_without_gitignore": "235b198fc6bcd0f6c004238bcae708e93eee9a11"
+  },
+  {
+    "path": "prebuilts/gas/linux-x86",
+    "repo": "platform/prebuilts/gas/linux-x86",
+    "commit": "b2a189331333e014bfef4c0425b3ef4b74accdd0",
+    "tree": "24ee754599e34d675b055199418aebe38fd1e839"
+  },
+  {
+    "path": "prebuilts-master/clang/host/linux-x86",
+    "repo": "platform/prebuilts/clang/host/linux-x86",
+    "commit": "6e3223f76384455acde43affde3df0ea9df66c0d",
+    "tree": "b2d417040452b5fb47ea22fb70d79741fa6ef455",
+    "subdir": "clang-r416183b"
+  },
+  {
+    "path": "prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8",
+    "repo": "platform/prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8",
+    "commit": "4e6f66acf138d40d9a80be24b275abb9c6eed729",
+    "tree": "5e4df7066a83089db4dac9b3033863d8615ff7d7"
+  },
+  {
+    "path": "prebuilts/build-tools",
+    "repo": "platform/prebuilts/build-tools",
+    "commit": "cfedc16ec3deb680fca6fe2aff44a1837a97b50d",
+    "tree": "606c59849adc573e23ea477b8490b7b02f725e91"
+  },
+  {
+    "path": "prebuilts/kernel-build-tools",
+    "repo": "kernel/prebuilts/build-tools",
+    "commit": "ca5b087f88c0302ff66f59a6f26be663e92baf15",
+    "tree": "64f7ae92ef97b370aa5547df5c3092d077fadb27"
+  },
+  {
+    "path": "tools/mkbootimg",
+    "repo": "platform/system/tools/mkbootimg",
+    "commit": "34bc8bfb493401f7aadbd3b434f9fbfa521e9301",
+    "tree": "b81189eeca6d15abaae77b3f3bb84e01ae6797ef",
+    "tree_without_gitignore": "7bc5a3e5057aba61c0c84c05b175d7a1fff1e848"
+  }
+]

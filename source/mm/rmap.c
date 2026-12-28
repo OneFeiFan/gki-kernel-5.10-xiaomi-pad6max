@@ -71,12 +71,19 @@
 #include <linux/backing-dev.h>
 #include <linux/page_idle.h>
 #include <linux/memremap.h>
+#include <linux/jiffies.h>
+#include <linux/jump_label.h>
+#include <linux/moduleparam.h>
+#include <linux/percpu.h>
+#include <linux/seqlock.h>
+#include <linux/sysfs.h>
 #include <linux/userfaultfd_k.h>
 
 #include <asm/tlbflush.h>
 
 #include <trace/events/tlb.h>
 
+#include <trace/hooks/vmscan.h>
 #include <trace/hooks/mm.h>
 
 #include "internal.h"
@@ -772,7 +779,245 @@ out:
 	return pmd;
 }
 
+#if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS)
+#define YUDI_LOOK_INTERVAL_MS	100
+
+struct yudi_look_counts {
+	u64 samples;
+	u64 centers_young;
+	u64 slots;
+	u64 present;
+	u64 young;
+	u64 windows_young;
+};
+
+struct yudi_look_cpu {
+	unsigned long next_sample;
+	seqcount_t seq;
+	struct yudi_look_counts counts;
+};
+
+static DEFINE_PER_CPU(struct yudi_look_cpu, yudi_look_data) = {
+	.next_sample = INITIAL_JIFFIES,
+	.seq = SEQCNT_ZERO(yudi_look_data.seq),
+};
+static DEFINE_STATIC_KEY_FALSE(yudi_look_key);
+
+bool yudi_look_vendor_hooks(void)
+{
+	return trace_android_vh_look_around_enabled() ||
+	       trace_android_vh_check_page_look_around_ref_enabled() ||
+	       trace_android_vh_test_clear_look_around_ref_enabled() ||
+	       trace_android_vh_look_around_migrate_page_enabled();
+}
+
+static bool yudi_look_valid(pte_t pte)
+{
+	return pte_present(pte) && pte_valid_user(pte) &&
+	       !pte_special(pte) && !pte_devmap(pte) && !pte_cont(pte);
+}
+
+/*
+ * The center just passed the normal young-bit test. Only read neighbors
+ * under its existing PTL. Never turn a PTE into a page pointer, modify
+ * another mapping, or borrow bits from page->flags. Hints die with this
+ * isolated list and never replace the target's own rmap walk.
+ */
+static void yudi_look_fill(const struct page_vma_mapped_walk *walk,
+			   struct yudi_look_window *window)
+{
+	struct vm_area_struct *vma = walk->vma;
+	unsigned long addr = walk->address, start, end, index;
+	int left, right, i;
+
+	if (window->nr || !walk->pmd || !walk->ptl || walk->flags ||
+	    yudi_look_vendor_hooks() || !vma->vm_file ||
+	    (READ_ONCE(vma->vm_flags) & (VM_SPECIAL | VM_HUGETLB | VM_LOCKED |
+					VM_SEQ_READ | VM_RAND_READ)))
+		return;
+	lockdep_assert_held(walk->ptl);
+	start = READ_ONCE(vma->vm_start);
+	end = READ_ONCE(vma->vm_end);
+	if (addr < start || addr >= end || !PAGE_ALIGNED(addr) ||
+	    !yudi_look_valid(ptep_get(walk->pte)))
+		return;
+
+	index = pte_index(addr);
+	left = min_t(unsigned long, YUDI_LOOK_RADIUS,
+		     min(index, (addr - start) >> PAGE_SHIFT));
+	right = min_t(unsigned long, YUDI_LOOK_RADIUS,
+		      min(PTRS_PER_PTE - 1 - index, (end - 1 - addr) >> PAGE_SHIFT));
+	window->scans++;
+	window->age = 0;
+	for (i = -left; i <= right; i++) {
+		pte_t pte;
+
+		if (!i)
+			continue;
+		pte = ptep_get(walk->pte + i);
+		if (yudi_look_valid(pte) && pte_young(pte))
+			window->pfns[window->nr++] = pte_pfn(pte);
+	}
+}
+
+/*
+ * Called only on a successful PTE walk, before any vendor callback.
+ * Stay on the same locked PTE page. Count slots, never follow their PFNs.
+ */
+static noinline void yudi_look_sample(const struct page_vma_mapped_walk *walk)
+{
+	struct vm_area_struct *vma = walk->vma;
+	struct page *page = walk->page;
+	unsigned long addr = walk->address;
+	struct yudi_look_cpu *cpu;
+	unsigned long start, end, index, now;
+	int left, right, i, present = 0, young = 0;
+	pte_t center;
+
+	if (!walk->pmd || !walk->pte || !walk->ptl || walk->flags)
+		return;
+	lockdep_assert_held(walk->ptl);
+
+	/* The PTE spinlock pins this process-context writer to its CPU. */
+	cpu = this_cpu_ptr(&yudi_look_data);
+	now = jiffies;
+	if (time_before(now, cpu->next_sample))
+		return;
+
+	if (yudi_look_vendor_hooks() || PageCompound(page) || PageKsm(page) ||
+	    PageActive(page) || PageUnevictable(page))
+		return;
+	if (READ_ONCE(vma->vm_flags) & (VM_SPECIAL | VM_HUGETLB | VM_LOCKED |
+				       VM_SEQ_READ | VM_RAND_READ))
+		return;
+
+	start = READ_ONCE(vma->vm_start);
+	end = READ_ONCE(vma->vm_end);
+	if (addr < start || addr >= end || !PAGE_ALIGNED(addr))
+		return;
+
+	index = pte_index(addr);
+	left = min_t(unsigned long, YUDI_LOOK_RADIUS,
+		     min(index, (addr - start) >> PAGE_SHIFT));
+	right = min_t(unsigned long, YUDI_LOOK_RADIUS,
+		      min(PTRS_PER_PTE - 1 - index, (end - 1 - addr) >> PAGE_SHIFT));
+	if (!left && !right)
+		return;
+
+	cpu->next_sample = now + msecs_to_jiffies(YUDI_LOOK_INTERVAL_MS);
+	center = ptep_get(walk->pte);
+	if (!yudi_look_valid(center))
+		return;
+
+	if (pte_young(center)) {
+		for (i = -left; i <= right; i++) {
+			pte_t pte;
+
+			if (!i)
+				continue;
+			pte = ptep_get(walk->pte + i);
+			if (!yudi_look_valid(pte))
+				continue;
+			present++;
+			if (pte_young(pte))
+				young++;
+		}
+	}
+
+	write_seqcount_begin(&cpu->seq);
+	cpu->counts.samples++;
+	if (pte_young(center)) {
+		cpu->counts.centers_young++;
+		cpu->counts.slots += left + right;
+		cpu->counts.present += present;
+		cpu->counts.young += young;
+		if (young)
+			cpu->counts.windows_young++;
+	}
+	write_seqcount_end(&cpu->seq);
+}
+
+static inline void yudi_look_around(const struct page_vma_mapped_walk *walk)
+{
+	if (static_branch_unlikely(&yudi_look_key))
+		yudi_look_sample(walk);
+}
+
+static int yudi_look_set(const char *val, const struct kernel_param *kp)
+{
+	if (sysfs_streq(val, "1"))
+		static_branch_enable(&yudi_look_key);
+	else if (sysfs_streq(val, "0"))
+		static_branch_disable(&yudi_look_key);
+	else
+		return -EINVAL;
+	return 0;
+}
+
+static int yudi_look_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u\n", static_key_enabled(&yudi_look_key));
+}
+
+static const struct kernel_param_ops yudi_look_ops = {
+	.set = yudi_look_set,
+	.get = yudi_look_get,
+};
+module_param_cb(yudi_look_around, &yudi_look_ops, NULL, 0600);
+MODULE_PARM_DESC(yudi_look_around, "Observe nearby PTE access bits (0 or 1)");
+
+static int yudi_look_stats_get(char *buf, const struct kernel_param *kp)
+{
+	struct yudi_look_counts total = {};
+	bool enabled = static_key_enabled(&yudi_look_key);
+	bool vendor = yudi_look_vendor_hooks();
+	int id;
+
+	for_each_possible_cpu(id) {
+		struct yudi_look_cpu *cpu = per_cpu_ptr(&yudi_look_data, id);
+		struct yudi_look_counts snapshot;
+		unsigned int seq;
+
+		do {
+			seq = read_seqcount_begin(&cpu->seq);
+			snapshot = cpu->counts;
+		} while (read_seqcount_retry(&cpu->seq, seq));
+		total.samples += snapshot.samples;
+		total.centers_young += snapshot.centers_young;
+		total.slots += snapshot.slots;
+		total.present += snapshot.present;
+		total.young += snapshot.young;
+		total.windows_young += snapshot.windows_young;
+	}
+
+	return sysfs_emit(buf,
+			  "enabled %u\nvendor_hooks %u\nprovider_allowed %u\n"
+			  "interval_ms %u\nradius %u\nsamples %llu\ncenters_young %llu\n"
+			  "slots %llu\npresent %llu\nyoung %llu\nwindows_young %llu\n",
+			  enabled, vendor, enabled && !vendor,
+			  YUDI_LOOK_INTERVAL_MS, YUDI_LOOK_RADIUS, total.samples,
+			  total.centers_young, total.slots, total.present,
+			  total.young, total.windows_young);
+}
+
+/* A command-line assignment also reaches the parameter setter. */
+static int yudi_look_stats_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops yudi_look_stats_ops = {
+	.set = yudi_look_stats_set,
+	.get = yudi_look_stats_get,
+};
+module_param_cb(yudi_look_around_stats, &yudi_look_stats_ops, NULL, 0400);
+MODULE_PARM_DESC(yudi_look_around_stats, "Cumulative PTE observation counters");
+#else
+static inline void yudi_look_around(const struct page_vma_mapped_walk *walk) { }
+#endif
+
 struct page_referenced_arg {
+	struct yudi_look_window *window;
 	int mapcount;
 	int referenced;
 	unsigned long vm_flags;
@@ -802,6 +1047,7 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 		}
 
 		if (pvmw.pte) {
+			yudi_look_around(&pvmw);
 			trace_android_vh_look_around(&pvmw, page, vma, &referenced);
 			if (ptep_clear_flush_young_notify(vma, address,
 						pvmw.pte)) {
@@ -813,8 +1059,15 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 				 * already gone, the unmap path will have set
 				 * PG_referenced or activated the page.
 				 */
-				if (likely(!(vma->vm_flags & VM_SEQ_READ)))
+				if (likely(!(vma->vm_flags & VM_SEQ_READ))) {
 					referenced++;
+#if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS)
+					if (pra->window) {
+						yudi_look_fill(&pvmw, pra->window);
+						pra->window = NULL;
+					}
+#endif
+				}
 			}
 		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
 			if (pmdp_clear_flush_young_notify(vma, address,
@@ -856,27 +1109,15 @@ static bool invalid_page_referenced_vma(struct vm_area_struct *vma, void *arg)
 	return false;
 }
 
-/**
- * page_referenced - test if the page was referenced
- * @page: the page to test
- * @is_locked: caller holds lock on the page
- * @memcg: target memory cgroup
- * @vm_flags: collect encountered vma->vm_flags who actually referenced the page
- *
- * Quick test_and_clear_referenced for all mappings of a page,
- *
- * Return: The number of mappings which referenced the page. Return -1 if
- * the function bailed out due to rmap lock contention.
- */
-int page_referenced(struct page *page,
-		    int is_locked,
-		    struct mem_cgroup *memcg,
-		    unsigned long *vm_flags)
+static int page_referenced_walk(struct page *page, int is_locked,
+				struct mem_cgroup *memcg, unsigned long *vm_flags,
+				struct yudi_look_window *window)
 {
 	int we_locked = 0;
 	struct page_referenced_arg pra = {
 		.mapcount = total_mapcount(page),
 		.memcg = memcg,
+		.window = window,
 	};
 	struct rmap_walk_control rwc = {
 		.rmap_one = page_referenced_one,
@@ -914,6 +1155,33 @@ int page_referenced(struct page *page,
 		unlock_page(page);
 
 	return rwc.contended ? -1 : pra.referenced;
+}
+#if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS)
+int yudi_page_referenced(struct page *page, unsigned long *vm_flags,
+			 struct yudi_look_window *window)
+{
+	return page_referenced_walk(page, 1, NULL, vm_flags, window);
+}
+#endif
+
+/**
+ * page_referenced - test if the page was referenced
+ * @page: the page to test
+ * @is_locked: caller holds lock on the page
+ * @memcg: target memory cgroup
+ * @vm_flags: collect encountered vma->vm_flags who actually referenced the page
+ *
+ * Quick test_and_clear_referenced for all mappings of a page,
+ *
+ * Return: The number of mappings which referenced the page. Return -1 if
+ * the function bailed out due to rmap lock contention.
+ */
+int page_referenced(struct page *page,
+		    int is_locked,
+		    struct mem_cgroup *memcg,
+		    unsigned long *vm_flags)
+{
+	return page_referenced_walk(page, is_locked, memcg, vm_flags, NULL);
 }
 EXPORT_SYMBOL_GPL(page_referenced);
 
@@ -1830,21 +2098,13 @@ static int page_not_mapped(struct page *page)
 	return !page_mapped(page);
 }
 
-/**
- * try_to_unmap - try to remove all page table mappings to a page
- * @page: the page to get unmapped
- * @flags: action and flags
- *
- * Tries to remove all the page table entries which are mapping this
- * page, used in the pageout path.  Caller must hold the page lock.
- *
- * If unmap is successful, return true. Otherwise, false.
- */
-bool try_to_unmap(struct page *page, enum ttu_flags flags)
+static bool try_to_unmap_mode(struct page *page, enum ttu_flags flags,
+			      bool *contended)
 {
 	struct rmap_walk_control rwc = {
 		.rmap_one = try_to_unmap_one,
 		.arg = (void *)flags,
+		.try_lock = !!contended,
 		.done = page_not_mapped,
 		.anon_lock = page_lock_anon_vma_read,
 	};
@@ -1872,7 +2132,30 @@ bool try_to_unmap(struct page *page, enum ttu_flags flags)
 	 * try_to_unmap() may return false when it is about to become true,
 	 * if page table locking is skipped: use TTU_SYNC to wait for that.
 	 */
+	if (contended)
+		*contended = rwc.contended;
 	return !page_mapcount(page);
+}
+
+/**
+ * try_to_unmap - try to remove all page table mappings to a page
+ * @page: the page to get unmapped
+ * @flags: action and flags
+ *
+ * Tries to remove all the page table entries which are mapping this
+ * page, used in the pageout path.  Caller must hold the page lock.
+ *
+ * If unmap is successful, return true. Otherwise, false.
+ */
+bool try_to_unmap(struct page *page, enum ttu_flags flags)
+{
+	return try_to_unmap_mode(page, flags, NULL);
+}
+
+/* vmscan has already split file THPs. Never change anon or migration walks. */
+bool try_to_unmap_file_nowait(struct page *page, bool *contended)
+{
+	return try_to_unmap_mode(page, TTU_BATCH_FLUSH, contended);
 }
 
 /**

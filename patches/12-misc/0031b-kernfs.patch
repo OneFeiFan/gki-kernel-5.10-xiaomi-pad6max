@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneFeiFan <3022504358@qq.com>
+Date: Sun, 1 Nov 2026 18:00:00 +0800
+Subject: [PATCH] kernfs: avoid small dynamic write buffers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep the r16 0059 changes together with their original attribution.
+
+Origin: Sultan Alsawaf（经 ztc1997） c4ea3b34cb
+Upstream-Status: Not-Upstream（第三方回移）
+KABI: none
+Depends-On: none
+Notes: r17 0031 拆分为独立导入项 0031b
+Tested-On: yudi 5.10.272（原完整系列，拆分后未单独上机）
+
+Original commit messages:
+
+----- 旧 0059：kernfs: Avoid dynamic memory allocation for small write_iter() buffers -----
+Author: Sultan Alsawaf <sultan@kerneltoast.com>
+
+Most write_iter() buffers are rather small and can fit on the stack,
+eliminating the need to allocate them dynamically. Reserve a 64 B stack
+buffer for this purpose to avoid the overhead of dynamic memory allocation.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+---
+diff --git a/fs/kernfs/file.c b/fs/kernfs/file.c
+index c75719312..c8f35fbc9 100644
+--- a/fs/kernfs/file.c
++++ b/fs/kernfs/file.c
+@@ -257,6 +257,7 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 	struct kernfs_open_file *of = kernfs_of(iocb->ki_filp);
+ 	ssize_t len = iov_iter_count(iter);
+ 	const struct kernfs_ops *ops;
++	char buf_onstack[SZ_64] __aligned(sizeof(long));
+ 	char *buf;
+ 
+ 	if (of->atomic_write_len) {
+@@ -266,13 +267,17 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 		len = min_t(size_t, len, PAGE_SIZE);
+ 	}
+ 
+-	buf = of->prealloc_buf;
+-	if (buf)
+-		mutex_lock(&of->prealloc_mutex);
+-	else
+-		buf = kmalloc(len + 1, GFP_KERNEL);
+-	if (!buf)
+-		return -ENOMEM;
++	if (len < sizeof(buf_onstack)) {
++		buf = buf_onstack;
++	} else {
++		buf = of->prealloc_buf;
++		if (buf)
++			mutex_lock(&of->prealloc_mutex);
++		else
++			buf = kmalloc(len + 1, GFP_KERNEL);
++		if (!buf)
++			return -ENOMEM;
++	}
+ 
+ 	if (copy_from_iter(buf, len, iter) != len) {
+ 		len = -EFAULT;
+@@ -306,7 +311,7 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ out_free:
+ 	if (buf == of->prealloc_buf)
+ 		mutex_unlock(&of->prealloc_mutex);
+-	else
++	else if (buf != buf_onstack)
+ 		kfree(buf);
+ 	return len;
+ }

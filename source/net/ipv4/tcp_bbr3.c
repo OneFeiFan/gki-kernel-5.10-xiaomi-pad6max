@@ -2029,11 +2029,15 @@ static void bbr3_init(struct sock *sk)
 	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk);
 	struct bbr3 *bbr;
 
-	bbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC);
-	if (unlikely(!bbr))
+	bbr = kzalloc(sizeof(*bbr), GFP_ATOMIC);
+	if (unlikely(!bbr)) {
+		/* Both algorithms are built in on GKI. No module reference to
+		 * transfer. Restore a working ACK path before init returns.
+		 */
+		if (IS_BUILTIN(CONFIG_TCP_CONG_BBR3))
+			inet_csk(sk)->icsk_ca_ops = &tcp_reno;
 		return;
-
-	memset(bbr, 0, sizeof(struct bbr3));
+	}
 
 	*bbr3_ptr = bbr;
 

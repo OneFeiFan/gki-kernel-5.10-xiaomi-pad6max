@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail if a built kernel .config lost a required option.
 
-Common/build.sh's defconfig check is skipped by 0002-skip-check_defconfig,
+Patch 0001b skips the stock savedefconfig comparison,
 so verify the generated .config explicitly after every build.
 """
 import sys

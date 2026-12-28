@@ -1830,6 +1830,12 @@ retry:
 	}
 
 	seg_freed = do_garbage_collect(sbi, segno, &gc_list, gc_type, force);
+	if (seg_freed < 0) {
+		if (gc_type == FG_GC)
+			sbi->cur_victim_sec = NULL_SECNO;
+		ret = seg_freed;
+		goto stop;
+	}
 	if (gc_type == FG_GC &&
 		seg_freed == f2fs_usable_segs_in_sec(sbi, segno))
 		sec_freed++;
@@ -1979,9 +1985,14 @@ static int free_segment_range(struct f2fs_sb_info *sbi,
 			.ilist = LIST_HEAD_INIT(gc_list.ilist),
 			.iroot = RADIX_TREE_INIT(gc_list.iroot, GFP_NOFS),
 		};
+		int freed;
 
-		do_garbage_collect(sbi, segno, &gc_list, FG_GC, true);
+		freed = do_garbage_collect(sbi, segno, &gc_list, FG_GC, true);
 		put_gc_inode(&gc_list);
+		if (freed < 0) {
+			err = freed;
+			goto out;
+		}
 
 		if (!gc_only && get_valid_blocks(sbi, segno, true)) {
 			err = -EAGAIN;

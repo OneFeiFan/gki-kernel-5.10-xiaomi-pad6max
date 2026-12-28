@@ -39,12 +39,24 @@ static DEFINE_SPINLOCK(hc_lock);
 static void *hc_buf;			/* request, then reply */
 static unsigned long hc_len;
 static u64 hc_seq;			/* the call in flight (0: none) */
-static int hc_state;			/* 0 idle, 1 request waiting, 2 read by the service, 3 replied */
+enum hc_phase { HC_IDLE, HC_READY, HC_READ, HC_REPLIED, HC_READING, HC_WRITING };
+static enum hc_phase hc_state;
 static long hc_result;
 static int hc_open;			/* the service's opens of /dev/xnu-hostcall (0: no service, calls fail at once) */
 
 struct hc_call { const void *req; unsigned long len; void *reply; unsigned long max; long result; };
 static DEFINE_MUTEX(hc_mutex);		/* one call at a time through the single slot (several CPUs may call) */
+
+/* hc_lock held. An unfinished copy owns the detached buffer until it
+ * checks its sequence again. The next call must not reuse those bytes.
+ */
+static void hc_cancel_locked(void)
+{
+	if (hc_state == HC_READING || hc_state == HC_WRITING)
+		hc_buf = NULL;
+	hc_state = HC_IDLE;
+	hc_seq = 0;
+}
 
 static void hc_call_body(void *p)
 {
@@ -72,15 +84,16 @@ static void hc_call_body(void *p)
 	}
 	hc_len = c->len;
 	hc_seq = ++seq;
-	hc_state = 1;
+	hc_state = HC_READY;
 	spin_unlock(&hc_lock);
 	wake_up_interruptible(&hc_req_wait);
 	/* until the reply, or the service closing its device with the call unanswered */
-	wait_event_timeout(hc_done_wait, READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
+	wait_event_timeout(hc_done_wait, READ_ONCE(hc_state) == HC_REPLIED ||
+			   READ_ONCE(hc_state) == HC_IDLE, HC_TIMEOUT);
 	spin_lock(&hc_lock);
-	if (hc_state != 3) {
-		r = hc_open ? -ETIMEDOUT : -ENODEV;
-		hc_state = 0; hc_seq = 0;
+	if (hc_state != HC_REPLIED) {
+		r = hc_state == HC_IDLE ? -ENODEV : -ETIMEDOUT;
+		hc_cancel_locked();
 		spin_unlock(&hc_lock);
 		goto out;
 	}
@@ -94,7 +107,7 @@ static void hc_call_body(void *p)
 		r = hc_len > c->max ? -EMSGSIZE : (long)n;
 	}
 	spin_lock(&hc_lock);
-	hc_state = 0; hc_seq = 0;
+	hc_state = HC_IDLE; hc_seq = 0;
 	spin_unlock(&hc_lock);
 out:
 	mutex_unlock(&hc_mutex);
@@ -119,47 +132,82 @@ EXPORT_SYMBOL(fki_hostcall);
 /* The service: read() the next request, prefixed with its 8-byte sequence number. */
 static ssize_t hc_read(struct file *f, char __user *buf, size_t n, loff_t *off)
 {
+	unsigned long len;
+	void *data;
 	u64 seq;
 	int err;
 
-	err = wait_event_interruptible(hc_req_wait, READ_ONCE(hc_state) == 1);
+	err = wait_event_interruptible(hc_req_wait, READ_ONCE(hc_state) == HC_READY);
 	if (err)
 		return err;
 	spin_lock(&hc_lock);
-	if (hc_state != 1) {
+	if (hc_state != HC_READY) {
 		spin_unlock(&hc_lock);
 		return -EAGAIN;
 	}
-	hc_state = 2;
-	seq = hc_seq;
-	spin_unlock(&hc_lock);
-	if (n < 8 + hc_len)
+	len = hc_len;
+	if (n < sizeof(seq) + len) {
+		spin_unlock(&hc_lock);
 		return -EMSGSIZE;
-	if (copy_to_user(buf, &seq, 8) || copy_to_user(buf + 8, hc_buf, hc_len))
+	}
+	hc_state = HC_READING;
+	seq = hc_seq;
+	data = hc_buf;
+	spin_unlock(&hc_lock);
+
+	err = copy_to_user(buf, &seq, sizeof(seq)) ||
+	      copy_to_user(buf + sizeof(seq), data, len);
+	spin_lock(&hc_lock);
+	if (hc_state != HC_READING || hc_seq != seq) {
+		spin_unlock(&hc_lock);
+		kvfree(data);
+		return -ESTALE;
+	}
+	hc_state = err ? HC_READY : HC_READ;
+	spin_unlock(&hc_lock);
+	if (err) {
+		wake_up_interruptible(&hc_req_wait);
 		return -EFAULT;
-	return 8 + hc_len;
+	}
+	return sizeof(seq) + len;
 }
 
 /* The service: write() the reply, prefixed with the request's sequence number. */
 static ssize_t hc_write(struct file *f, const char __user *buf, size_t n, loff_t *off)
 {
+	void *data;
 	u64 seq;
+	int err;
 
-	if (n < 8 || n - 8 > HC_MAX)
+	if (n < sizeof(seq) || n - sizeof(seq) > HC_MAX)
 		return -EINVAL;
-	if (copy_from_user(&seq, buf, 8))
+	if (copy_from_user(&seq, buf, sizeof(seq)))
 		return -EFAULT;
 	spin_lock(&hc_lock);
-	if (hc_state != 2 || seq != hc_seq) {
+	if (hc_state != HC_READ || seq != hc_seq) {
 		spin_unlock(&hc_lock);
-		return -ESTALE;		/* the call timed out meanwhile */
+		return -ESTALE;
 	}
+	hc_state = HC_WRITING;
+	data = hc_buf;
 	spin_unlock(&hc_lock);
-	if (copy_from_user(hc_buf, buf + 8, n - 8))
+
+	err = copy_from_user(data, buf + sizeof(seq), n - sizeof(seq));
+	spin_lock(&hc_lock);
+	if (hc_state != HC_WRITING || hc_seq != seq) {
+		spin_unlock(&hc_lock);
+		kvfree(data);
+		return -ESTALE;
+	}
+	if (err) {
+		hc_state = HC_READ;
+		spin_unlock(&hc_lock);
 		return -EFAULT;
-	hc_len = n - 8;
+	}
+	hc_len = n - sizeof(seq);
 	hc_result = 0;
-	WRITE_ONCE(hc_state, 3);
+	hc_state = HC_REPLIED;
+	spin_unlock(&hc_lock);
 	wake_up(&hc_done_wait);
 	return n;
 }
@@ -229,7 +277,8 @@ static int hc_dev_open(struct inode *i, struct file *f)
 static int hc_dev_release(struct inode *i, struct file *f)
 {
 	spin_lock(&hc_lock);
-	hc_open--;
+	if (!--hc_open && hc_state != HC_REPLIED)
+		hc_cancel_locked();
 	spin_unlock(&hc_lock);
 	wake_up(&hc_done_wait);		/* a call waiting on this service fails now */
 	return 0;

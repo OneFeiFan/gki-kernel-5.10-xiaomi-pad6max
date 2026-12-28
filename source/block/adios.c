@@ -692,6 +692,9 @@ static inline u8 adios_optype_not_read(struct request *rq) {
 
 // Helper function to retrieve adios_rq_data from a request
 static inline struct adios_rq_data *get_rq_data(struct request *rq) {
+	/* A flush sequence can reuse this union after PREFLUSH is cleared. */
+	if (!(rq->rq_flags & RQF_ELVPRIV))
+		return NULL;
 	return rq->elv.priv[0];
 }
 
@@ -713,8 +716,9 @@ static inline u32 eval_adios_state(struct adios_data *ad, u32 shift)
 { return eval_this_adios_state(get_adios_state(ad), shift); }
 
 // Add a request to the deadline-sorted red-black tree
-static void add_to_dl_tree(
-		struct adios_data *ad, bool dl_idx, struct request *rq) {
+static bool add_to_dl_tree(struct adios_data *ad, bool dl_idx,
+			   struct request *rq)
+{
 	struct rb_root_cached *root = &ad->dl_tree[dl_idx];
 	struct rb_node **link = &(root->rb_root.rb_node), *parent = NULL;
 	bool leftmost = true;
@@ -759,7 +763,7 @@ static void add_to_dl_tree(
 	if (!dlg || dlg->deadline != deadline) {
 		dlg = kmem_cache_zalloc(ad->dl_group_pool, GFP_ATOMIC);
 		if (!dlg)
-			return;
+			return false;
 		dlg->deadline = deadline;
 		INIT_LIST_HEAD(&dlg->rqs);
 		rb_link_node(&dlg->node, parent, link);
@@ -771,6 +775,7 @@ found:
 
 	if (was_empty)
 		set_adios_state(ad, ADIOS_STATE_DL, dl_idx, true);
+	return true;
 }
 
 // Remove a request from the deadline-sorted red-black tree
@@ -838,15 +843,17 @@ static void adios_depth_updated(struct blk_mq_hw_ctx *hctx) {
 	sbitmap_queue_min_shallow_depth(tags->bitmap_tags, 1);
 }
 
-// Handle request merging after a merge operation
+/*
+ * A bio merge does not move a request to a different arrival time or
+ * class. Keep the original deadline and group even under memory pressure.
+ */
 static void adios_request_merged(struct request_queue *q, struct request *req,
-				  enum elv_merge type) {
-	bool dl_idx = adios_optype_not_read(req);
-	struct adios_data *ad = q->elevator->elevator_data;
+				 enum elv_merge type)
+{
+	struct adios_rq_data *rd = get_rq_data(req);
 
-	// Reposition request in the deadline-sorted tree
-	del_from_dl_tree(ad, dl_idx, req);
-	add_to_dl_tree(ad, dl_idx, req);
+	if (rd)
+		rd->block_size = blk_rq_bytes(req);
 }
 
 // Handle merging of requests after one has been merged into another
@@ -883,13 +890,41 @@ static bool adios_bio_merge(struct request_queue *q, struct bio *bio,
 	return ret;
 }
 
+static void insert_to_prio_queue(struct adios_data *ad,
+				 struct request *rq, bool pq_idx)
+{
+	struct adios_rq_data *rd = get_rq_data(rq);
+
+	/* The priority FIFO can dispatch even without per-request data. */
+	if (rd) {
+		union adios_in_flight_rqs ifr = {
+			.count = 1,
+			.total_pred_lat = rd->pred_lat,
+		};
+
+		rd->managed = true;
+		atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
+	}
+
+	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
+		bool was_empty = list_empty(&ad->prio_queue[pq_idx]);
+
+		list_add_tail(&rq->queuelist, &ad->prio_queue[pq_idx]);
+		if (was_empty)
+			set_adios_state(ad, ADIOS_STATE_PQ, pq_idx, true);
+	}
+}
+
 static bool merge_or_insert_to_dl_tree(struct adios_data *ad,
-		struct request *rq, struct request_queue *q) {
+				       struct request *rq, struct request_queue *q)
+{
+	if (!get_rq_data(rq))
+		goto fallback;
 	if (blk_mq_sched_try_insert_merge(q, rq))
 		return true;
 
-	bool dl_idx = adios_optype_not_read(rq);
-	add_to_dl_tree(ad, dl_idx, rq);
+	if (!add_to_dl_tree(ad, adios_optype_not_read(rq), rq))
+		goto fallback;
 
 	if (rq_mergeable(rq)) {
 		elv_rqhash_add(q, rq);
@@ -898,25 +933,11 @@ static bool merge_or_insert_to_dl_tree(struct adios_data *ad,
 	}
 
 	return false;
-}
 
-static void insert_to_prio_queue(struct adios_data *ad,
-		struct request *rq, bool pq_idx) {
-	struct adios_rq_data *rd = get_rq_data(rq);
-
-	/* We're sure that rd->managed == true */
-	union adios_in_flight_rqs ifr = {
-		.count          = 1,
-		.total_pred_lat = rd->pred_lat,
-	};
-	atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
-
-	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
-		bool was_empty = list_empty(&ad->prio_queue[pq_idx]);
-		list_add_tail(&rq->queuelist, &ad->prio_queue[pq_idx]);
-		if (was_empty)
-			set_adios_state(ad, ADIOS_STATE_PQ, pq_idx, true);
-	}
+fallback:
+	/* No deadline group means no merge hash entry. Keep the I/O live. */
+	insert_to_prio_queue(ad, rq, 1);
+	return false;
 }
 
 // Insert a request into the scheduler (after Read & Write models stabilized)
@@ -928,12 +949,13 @@ static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
 	u8 optype = adios_optype(rq);
 	bool rq_is_flush;
 
-	rd->managed = true;
-	rd->block_size = blk_rq_bytes(rq);
-	rd->pred_lat =
-		latency_model_predict(&ad->latency_model[optype], rd->block_size);
-	if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
-		rd->pred_lat = ad->lat_model_latency_limit;
+	if (rd) {
+		rd->block_size = blk_rq_bytes(rq);
+		rd->pred_lat = latency_model_predict(&ad->latency_model[optype],
+						     rd->block_size);
+		if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
+			rd->pred_lat = ad->lat_model_latency_limit;
+	}
 
 	/* Tier-0: at_head Requests */
 	if (at_head) {
@@ -971,7 +993,10 @@ static void insert_request_pre_stability(struct blk_mq_hw_ctx *hctx,
 	u8 pq_idx = at_head ? 0 : 1;
 	bool stable = false;
 
-	rd->managed = true;
+	if (!rd) {
+		insert_to_prio_queue(ad, rq, pq_idx);
+		return;
+	}
 	rd->block_size = blk_rq_bytes(rq);
 	rd->pred_lat =
 		latency_model_predict(&ad->latency_model[optype], rd->block_size);
@@ -1021,9 +1046,11 @@ static void adios_prepare_request(struct request *rq) {
 	struct adios_rq_data *rd;
 
 	rd = mempool_alloc(ad->rq_data_pool, GFP_ATOMIC);
+	rq->elv.priv[0] = rd;
+	if (!rd)
+		return;
 	memset(rd, 0, sizeof(*rd));
 	rd->rq = rq;
-	rq->elv.priv[0] = rd;
 }
 
 static struct adios_rq_data *get_dl_first_rd(struct adios_data *ad, bool idx) {
@@ -1156,12 +1183,16 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 		ad->bq_state[page] |= 1U << dest_idx;
 		ad->batch_count[page][optype]++;
 		optype_count[optype]++;
+		rd->managed = true;
 		added_lat += rd->pred_lat;
 		count++;
 	}} while (!stop);
 
-	if (bq_batch_order == ADIOS_BO_ELEVATOR && ad->batch_count[page][1] > 1)
-			list_sort(NULL, &ad->batch_queue[page][1], cmp_rq_pos);
+	/* An async tier may contain reads and discards as well as writes. */
+	if (bq_batch_order == ADIOS_BO_ELEVATOR &&
+	    !list_empty(&ad->batch_queue[page][1]) &&
+	    !list_is_singular(&ad->batch_queue[page][1]))
+		list_sort(NULL, &ad->batch_queue[page][1], cmp_rq_pos);
 
 	if (count) {
 		/* We're sure that every request's rd->managed == true */
@@ -1198,6 +1229,8 @@ static inline struct request *pop_bq_request(
 		list_first_entry_or_null(q, struct request, queuelist);
 	if (rq) {
 		list_del_init(&rq->queuelist);
+		if (ad->is_rotational)
+			ad->head_pos = blk_rq_pos(rq) + blk_rq_sectors(rq);
 		if (list_empty(q))
 			ad->bq_state[page] &= ~(1U << idx);
 	}
@@ -1229,7 +1262,7 @@ static struct request *pop_next_bq_request_elevator(struct adios_data *ad) {
 	rq = pop_bq_request(ad, bq_idx, direction);
 
 	/* If batch queue for the sync requests just became empty */
-	if (bq_idx == 0 && rq && !(bq_state & 0x1))
+	if (bq_idx == 0 && rq && !(ad->bq_state[ad->bq_page] & 1))
 		update_elv_direction(ad);
 
 	return rq;
@@ -1288,17 +1321,16 @@ static struct request *dispatch_from_pq(struct adios_data *ad) {
 
 	guard(spinlock_irqsave)(&ad->pq_lock);
 	u32 pq_state = eval_adios_state(ad, ADIOS_STATE_PQ);
-	u8  pq_idx = pq_state >> 1;
+	/* Queue zero (at_head) wins when both priority queues have work. */
+	u8 pq_idx = !(pq_state & 1);
 	struct list_head *q = &ad->prio_queue[pq_idx];
 
 	if (unlikely(list_empty(q))) return NULL;
 
 	rq = list_first_entry(q, struct request, queuelist);
 	list_del_init(&rq->queuelist);
-	if (list_empty(q)) {
+	if (list_empty(q))
 		set_adios_state(ad, ADIOS_STATE_PQ, pq_idx, false);
-		update_elv_direction(ad);
-	}
 	return rq;
 }
 
@@ -1356,8 +1388,16 @@ static struct request *adios_dispatch_request(struct blk_mq_hw_ctx *hctx) {
 
 retry:
 	rq = dispatch_from_pq(ad);
-	if (rq)
+	if (rq) {
+		/* Drop pq_lock before touching any batch list. */
+		if (ad->is_rotational) {
+			guard(spinlock_irqsave)(&ad->bq_lock);
+
+			ad->head_pos = blk_rq_pos(rq) + blk_rq_sectors(rq);
+			update_elv_direction(ad);
+		}
 		goto found;
+	}
 
 	rq = dispatch_from_bq(ad);
 	if (rq)
@@ -1378,9 +1418,6 @@ retry:
 
 	return NULL;
 found:
-	if (ad->is_rotational)
-		ad->head_pos = blk_rq_pos(rq) + blk_rq_sectors(rq);
-
 	rq->rq_flags |= RQF_STARTED;
 	return rq;
 }
@@ -1393,24 +1430,36 @@ static void update_timer_callback(struct timer_list *t) {
 		latency_model_update(ad, &ad->latency_model[optype]);
 }
 
+/* A request may return to the scheduler before its final completion. */
+static u64 adios_unaccount(struct adios_data *ad, struct adios_rq_data *rd)
+{
+	union adios_in_flight_rqs charge;
+
+	if (!rd || !rd->managed)
+		return 0;
+	rd->managed = false;
+	charge.count = 1;
+	charge.total_pred_lat = rd->pred_lat;
+	return atomic64_sub_return(charge.scalar, &ad->in_flight_rqs.atomic);
+}
+
+static void adios_requeue_request(struct request *rq)
+{
+	/* DONTPREP goes straight back to hctx dispatch, without reinsertion. */
+	if (!(rq->rq_flags & RQF_DONTPREP))
+		adios_unaccount(rq->q->elevator->elevator_data, get_rq_data(rq));
+}
+
 // Handle the completion of a request
 static void adios_completed_request(struct request *rq, u64 now) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
 	struct adios_rq_data *rd = get_rq_data(rq);
 	union adios_in_flight_rqs ifr = { .scalar = 0 };
 
-	// Flush/FUA requests carry no scheduler data.
-	if (op_is_flush(rq->cmd_flags) || !rd)
+	if (!rd)
 		return;
 
-	if (rd->managed) {
-		union adios_in_flight_rqs ifr_to_sub = {
-			.count          = 1,
-			.total_pred_lat = rd->pred_lat,
-		};
-		ifr.scalar = atomic64_sub_return(
-			ifr_to_sub.scalar, &ad->in_flight_rqs.atomic);
-	}
+	ifr.scalar = adios_unaccount(ad, rd);
 	u8 optype = adios_optype(rq);
 
 	unsigned long flags;
@@ -1466,7 +1515,7 @@ static void adios_completed_request(struct request *rq, u64 now) {
 static void adios_finish_request(struct request *rq) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
 
-	if (rq->elv.priv[0]) {
+	if (get_rq_data(rq)) {
 		// Free adios_rq_data back to the memory pool
 		mempool_free(get_rq_data(rq), ad->rq_data_pool);
 		rq->elv.priv[0] = NULL;
@@ -2033,6 +2082,7 @@ static struct elevator_type mq_adios = {
 		.insert_requests	= adios_insert_requests,
 		.prepare_request	= adios_prepare_request,
 		.dispatch_request	= adios_dispatch_request,
+		.requeue_request	= adios_requeue_request,
 		.completed_request	= adios_completed_request,
 		.finish_request		= adios_finish_request,
 		.has_work			= adios_has_work,

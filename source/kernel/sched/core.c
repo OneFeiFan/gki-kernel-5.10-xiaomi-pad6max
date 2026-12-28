@@ -8053,12 +8053,32 @@ static void cpu_cgroup_css_released(struct cgroup_subsys_state *css)
 static void cpu_cgroup_css_free(struct cgroup_subsys_state *css)
 {
 	struct task_group *tg = css_tg(css);
+#ifdef CONFIG_CFS_BANDWIDTH
+	struct cfs_bandwidth_state *cfs_b = tg_cfs_bandwidth(tg);
+	bool had_quota;
+
+	/* No writers remain, but the period timer can adjust the quota. */
+	raw_spin_lock_irq(&cfs_b->lock);
+	had_quota = cfs_b->quota != RUNTIME_INF;
+	raw_spin_unlock_irq(&cfs_b->lock);
+#endif
 
 	/*
 	 * Relies on the RCU grace period between css_released() and this.
 	 */
-	sched_free_group(tg);
 	trace_android_vh_cpu_cgroup_css_free(css);
+	sched_free_group(tg);
+#ifdef CONFIG_CFS_BANDWIDTH
+	/*
+	 * Balance a finite quota only after both timers have stopped.
+	 * This CSS worker may sleep, unlike sched_free_group_rcu().
+	 */
+	if (had_quota) {
+		cpus_read_lock();
+		cfs_bandwidth_usage_dec();
+		cpus_read_unlock();
+	}
+#endif
 }
 
 /*

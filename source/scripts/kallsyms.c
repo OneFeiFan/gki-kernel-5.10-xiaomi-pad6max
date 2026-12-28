@@ -98,6 +98,7 @@ static bool is_ignored_symbol(const char *name, char type)
 		"kallsyms_num_syms",
 		"kallsyms_names",
 		"kallsyms_markers",
+		"kallsyms_seqs_of_names",
 		"kallsyms_token_table",
 		"kallsyms_token_index",
 		/* Exclude linker generated symbols which vary between passes */
@@ -388,8 +389,9 @@ static int symbol_absolute(const struct sym_entry *s)
 static int compare_names(const void *a, const void *b)
 {
 	int ret;
-	char sa_namebuf[KSYM_NAME_LEN];
-	char sb_namebuf[KSYM_NAME_LEN];
+	/* Expansion includes the type byte before the symbol name. */
+	char sa_namebuf[KSYM_NAME_LEN + 1];
+	char sb_namebuf[KSYM_NAME_LEN + 1];
 	const struct sym_entry *sa = *(const struct sym_entry **)a;
 	const struct sym_entry *sb = *(const struct sym_entry **)b;
 
@@ -419,7 +421,7 @@ static void write_src(void)
 	unsigned int i, k, off;
 	unsigned int best_idx[256];
 	unsigned int *markers;
-	char buf[KSYM_NAME_LEN];
+	char buf[KSYM_NAME_LEN + 1];
 
 	printf("#include <asm/bitsperlong.h>\n");
 	printf("#if BITS_PER_LONG == 64\n");

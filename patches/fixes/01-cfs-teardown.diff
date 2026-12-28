@@ -1,0 +1,13 @@
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index b0d7b85cb..897b469fc 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -5522,7 +5522,7 @@ void start_cfs_bandwidth(struct cfs_bandwidth_state *cfs_b)
+ static void destroy_cfs_bandwidth(struct cfs_bandwidth_state *cfs_b)
+ {
+ 	/* init_cfs_bandwidth() was not called */
+-	if (!cfs_b->throttled_cfs_rq.next)
++	if (!cfs_b || !cfs_b->throttled_cfs_rq.next)
+ 		return;
+ 
+ 	hrtimer_cancel(&cfs_b->period_timer);

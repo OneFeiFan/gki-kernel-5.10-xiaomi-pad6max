@@ -1,0 +1,20 @@
+diff --git a/drivers/block/zram/zcomp.c b/drivers/block/zram/zcomp.c
+--- a/drivers/block/zram/zcomp.c
++++ b/drivers/block/zram/zcomp.c
+@@ -156,10 +156,12 @@
+ 		const void *src, unsigned int src_len, void *dst)
+ {
+ 	unsigned int dst_len = PAGE_SIZE;
+-
+-	return crypto_comp_decompress(zstrm->tfm,
+-			src, src_len,
+-			dst, &dst_len);
++	int ret;
++
++	ret = crypto_comp_decompress(zstrm->tfm, src, src_len, dst, &dst_len);
++	if (ret)
++		return ret;
++	return dst_len == PAGE_SIZE ? 0 : -EIO;
+ }
+ 
+ int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)

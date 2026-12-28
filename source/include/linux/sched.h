@@ -1655,6 +1655,10 @@ static __always_inline bool is_percpu_thread(void)
 #define PFA_SPEC_IB_FORCE_DISABLE	6	/* Indirect branch speculation permanently restricted */
 #define PFA_SPEC_SSB_NOEXEC		7	/* Speculative Store Bypass clear on execve() */
 
+#ifdef CONFIG_UID_SYS_STATS
+#define PFA_UID_ACCOUNTED		8	/* Exit stats transferred to UID totals */
+#endif
+
 #define TASK_PFA_TEST(name, func)					\
 	static inline bool task_##func(struct task_struct *p)		\
 	{ return test_bit(PFA_##name, &p->atomic_flags); }
@@ -1666,6 +1670,12 @@ static __always_inline bool is_percpu_thread(void)
 #define TASK_PFA_CLEAR(name, func)					\
 	static inline void task_clear_##func(struct task_struct *p)	\
 	{ clear_bit(PFA_##name, &p->atomic_flags); }
+
+#ifdef CONFIG_UID_SYS_STATS
+TASK_PFA_TEST(UID_ACCOUNTED, uid_accounted)
+TASK_PFA_SET(UID_ACCOUNTED, uid_accounted)
+TASK_PFA_CLEAR(UID_ACCOUNTED, uid_accounted)
+#endif
 
 TASK_PFA_TEST(NO_NEW_PRIVS, no_new_privs)
 TASK_PFA_SET(NO_NEW_PRIVS, no_new_privs)

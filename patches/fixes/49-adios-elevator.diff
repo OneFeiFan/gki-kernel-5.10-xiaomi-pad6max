@@ -1,0 +1,75 @@
+diff --git a/block/adios.c b/block/adios.c
+--- a/block/adios.c
++++ b/block/adios.c
+@@ -1185,8 +1185,11 @@
+ 		count++;
+ 	}} while (!stop);
+ 
+-	if (bq_batch_order == ADIOS_BO_ELEVATOR && ad->batch_count[page][1] > 1)
+-			list_sort(NULL, &ad->batch_queue[page][1], cmp_rq_pos);
++	/* An async tier may contain reads and discards as well as writes. */
++	if (bq_batch_order == ADIOS_BO_ELEVATOR &&
++	    !list_empty(&ad->batch_queue[page][1]) &&
++	    !list_is_singular(&ad->batch_queue[page][1]))
++		list_sort(NULL, &ad->batch_queue[page][1], cmp_rq_pos);
+ 
+ 	if (count) {
+ 		/* We're sure that every request's rd->managed == true */
+@@ -1223,6 +1226,8 @@
+ 		list_first_entry_or_null(q, struct request, queuelist);
+ 	if (rq) {
+ 		list_del_init(&rq->queuelist);
++		if (ad->is_rotational)
++			ad->head_pos = blk_rq_pos(rq) + blk_rq_sectors(rq);
+ 		if (list_empty(q))
+ 			ad->bq_state[page] &= ~(1U << idx);
+ 	}
+@@ -1254,7 +1259,7 @@
+ 	rq = pop_bq_request(ad, bq_idx, direction);
+ 
+ 	/* If batch queue for the sync requests just became empty */
+-	if (bq_idx == 0 && rq && !(bq_state & 0x1))
++	if (bq_idx == 0 && rq && !(ad->bq_state[ad->bq_page] & 1))
+ 		update_elv_direction(ad);
+ 
+ 	return rq;
+@@ -1320,10 +1325,8 @@
+ 
+ 	rq = list_first_entry(q, struct request, queuelist);
+ 	list_del_init(&rq->queuelist);
+-	if (list_empty(q)) {
++	if (list_empty(q))
+ 		set_adios_state(ad, ADIOS_STATE_PQ, pq_idx, false);
+-		update_elv_direction(ad);
+-	}
+ 	return rq;
+ }
+ 
+@@ -1381,8 +1384,16 @@
+ 
+ retry:
+ 	rq = dispatch_from_pq(ad);
+-	if (rq)
++	if (rq) {
++		/* Drop pq_lock before touching any batch list. */
++		if (ad->is_rotational) {
++			guard(spinlock_irqsave)(&ad->bq_lock);
++
++			ad->head_pos = blk_rq_pos(rq) + blk_rq_sectors(rq);
++			update_elv_direction(ad);
++		}
+ 		goto found;
++	}
+ 
+ 	rq = dispatch_from_bq(ad);
+ 	if (rq)
+@@ -1403,9 +1414,6 @@
+ 
+ 	return NULL;
+ found:
+-	if (ad->is_rotational)
+-		ad->head_pos = blk_rq_pos(rq) + blk_rq_sectors(rq);
+-
+ 	rq->rq_flags |= RQF_STARTED;
+ 	return rq;
+ }

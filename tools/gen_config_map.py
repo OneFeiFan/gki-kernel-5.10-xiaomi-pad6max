@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """生成 Docker 全家桶配置映射表（5.10 适用性 + 当前值 + check-config 状态）。"""
+import argparse
+import datetime
 import os
+from pathlib import Path
 import re
 import sys
 
-HOME = os.path.expanduser("~")
-KERNEL = os.path.join(HOME, "kernel-dev")
-REF = os.path.join(HOME, "kernel-sources/refs/kernel-workshop-docker/patch/fulldocker/defconfig_append")
-CFG = os.path.join(HOME, "kernel-sources/out-final/common/.config")
-CHECK = os.path.join(HOME, "kernel-sources/docker-check-final.txt")
-OUT = os.path.join(KERNEL, ".claude/plans/gki-docker/config-map.md")
+KERNEL = Path(__file__).resolve().parents[1] / "source"
 
 
 def kconfig_symbols():
@@ -81,11 +79,22 @@ def classify(name):
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path, help="参考 defconfig_append")
+    parser.add_argument("config", type=Path, help="本次构建的 .config")
+    parser.add_argument("check", type=Path, help="docker-check-config.sh 的文本输出")
+    parser.add_argument("output", type=Path, help="写入新的 Markdown 文件")
+    args = parser.parse_args()
+    for path in (args.reference, args.config, args.check):
+        if not path.is_file():
+            parser.error(f"缺少输入文件 {path}")
+    if args.output.exists():
+        parser.error(f"目标已存在 {args.output}")
     syms = kconfig_symbols()
-    cfg = parse_config(CFG)
-    check = parse_check(CHECK)
+    cfg = parse_config(args.config)
+    check = parse_check(args.check)
     ref = []
-    with open(REF, encoding="utf-8", errors="ignore") as f:
+    with open(args.reference, encoding="utf-8", errors="ignore") as f:
         for line in f:
             m = re.match(r"CONFIG_([A-Za-z0-9_]+)=", line)
             if m:
@@ -101,8 +110,8 @@ def main() -> int:
 
     lines = []
     lines.append("# 参考项目配置 → 5.10 映射表\n")
-    lines.append(f"生成时间：2026-10-25  \n参考配置总数：{len(ref)}  \n5.10 存在：{len(ref) - len(missing_510)}  \n5.10 不存在：{len(missing_510)}\n")
-    lines.append("## 5.10 不存在的 8 项\n")
+    lines.append(f"生成日期 {datetime.date.today()}  \n参考配置总数：{len(ref)}  \n5.10 存在：{len(ref) - len(missing_510)}  \n5.10 不存在：{len(missing_510)}\n")
+    lines.append(f"## 5.10 不存在的 {len(missing_510)} 项\n")
     lines.append("| 配置 | 说明 |")
     lines.append("|---|---|")
     notes = {
@@ -141,13 +150,13 @@ def main() -> int:
             lines.append(f"| `CONFIG_{s}` | Y | {cur} | {sec}/{res} | {advice} |")
         lines.append("")
 
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8") as f:
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with open(args.output, "x", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
     missing_required = sorted(s for s in ref if s in syms and check.get(s, ("-", ""))[1] == "missing" and check.get(s)[0] == "required")
     missing_optional = sorted(s for s in ref if s in syms and check.get(s, ("-", ""))[1] == "missing" and check.get(s)[0] == "optional")
-    print(f"wrote {OUT}")
+    print(f"wrote {args.output}")
     print(f"ref={len(ref)} exists={len(ref)-len(missing_510)} missing510={len(missing_510)}")
     print(f"docker required missing ({len(missing_required)}): {', '.join(missing_required)}")
     print(f"docker optional missing ({len(missing_optional)}): {', '.join(missing_optional)}")

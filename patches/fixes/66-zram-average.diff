@@ -1,0 +1,137 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -48,6 +48,7 @@
+ #include <linux/part_stat.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
++#include <linux/math64.h>
+ #include <linux/memcontrol.h>
+ #include <linux/vmstat.h>
+ #include "zram_drv.h"
+@@ -71,6 +72,7 @@
+ static const struct block_device_operations zram_wb_devops;
+ #ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
+ #define TIME_DIFF_MS   200U
++#define ZRAM_AVG_SHIFT 16
+ /* default_time_list for page life statics and the unit is seconds */
+ static  int default_time_list[] = {60, 120, 180, 300, 600};
+ #endif
+@@ -1278,25 +1280,42 @@
+ 	} while (old_max != cur_max);
+ }
+ 
+-static void average_size(struct zram *zram, const s64 pages_store)
+-{
+-	ktime_t cur_time = ktime_get_boottime();
+-	unsigned long new_avg;
+-	ktime_t  diff_time;
+-
+-	if (!zram->first_time) {
+-		zram->last_time = zram->first_time = cur_time;
+-		atomic64_set(&zram->avg_size, pages_store);
++/* Serialize the occasional sample, not the per-slot fast path. */
++static DEFINE_SPINLOCK(zram_sample_lock);
++
++static void average_size(struct zram *zram)
++{
++	ktime_t now = ktime_get_boottime();
++	ktime_t last = READ_ONCE(zram->last_time);
++	unsigned long flags;
++	u64 mean, sample, interval, span;
++
++	if (last && ktime_to_ms(now - last) <= TIME_DIFF_MS)
++		return;
++
++	spin_lock_irqsave(&zram_sample_lock, flags);
++	last = zram->last_time;
++	if (last && ktime_to_ms(now - last) <= TIME_DIFF_MS)
++		goto out;
++
++	/* Keep fractional pages and avoid forming a page-nanosecond product. */
++	sample = (u64)atomic64_read(&zram->stats.pages_stored) << ZRAM_AVG_SHIFT;
++	if (!last) {
++		zram->first_time = now;
++		mean = sample;
+ 	} else {
+-		diff_time = ktime_sub(cur_time, zram->last_time);
+-		if (ktime_to_ms(diff_time) > TIME_DIFF_MS) {
+-			new_avg = ((zram->last_time - zram->first_time) * atomic64_read(&zram->avg_size)
+-				+ diff_time * pages_store) / (cur_time - zram->first_time);
+-			atomic64_set(&zram->avg_size, new_avg);
+-			zram->last_time = cur_time;
+-		}
+-	}
+-	return;
++		mean = atomic64_read(&zram->avg_size);
++		interval = now - last;
++		span = now - zram->first_time;
++		if (mean < sample)
++			mean += mul_u64_u64_div_u64(sample - mean, interval, span);
++		else if (mean > sample)
++			mean -= mul_u64_u64_div_u64(mean - sample, interval, span);
++	}
++	atomic64_set(&zram->avg_size, mean);
++	WRITE_ONCE(zram->last_time, now);
++out:
++	spin_unlock_irqrestore(&zram_sample_lock, flags);
+ }
+ 
+ static void free_pages_life(struct zram_pages_life *pl)
+@@ -2053,7 +2072,9 @@
+ 		struct device_attribute *attr, char *buf)
+ {
+ 	struct zram *zram = dev_to_zram(dev);
+-	return scnprintf(buf, PAGE_SIZE, "%8llu\n", (u64)atomic64_read(&zram->avg_size));
++	u64 mean = atomic64_read(&zram->avg_size);
++
++	return scnprintf(buf, PAGE_SIZE, "%8llu\n", mean >> ZRAM_AVG_SHIFT);
+ }
+ #endif
+ 
+@@ -2192,7 +2213,7 @@
+ out:
+ 	atomic64_dec(&zram->stats.pages_stored);
+ #ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
+-	average_size(zram, atomic64_read(&zram->stats.pages_stored));
++	average_size(zram);
+ #endif
+ 	zram_set_handle(zram, index, 0);
+ 	zram_set_obj_size(zram, index, 0);
+@@ -2425,12 +2446,11 @@
+ #endif
+         }
+ #endif
++	/* Publish the charge before a competing discard can drop it. */
++	atomic64_inc(&zram->stats.pages_stored);
+ 	zram_slot_unlock(zram, index);
+-
+-	/* Update stats */
+-	atomic64_inc(&zram->stats.pages_stored);
+ #ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
+-	average_size(zram, atomic64_read(&zram->stats.pages_stored));
++	average_size(zram);
+ 	update_origin_pages_max(zram,
+ 		atomic64_read(&zram->stats.pages_stored));
+ #endif
+@@ -2715,6 +2735,10 @@
+ 	/* I/O operation under all of CPU are done so let's free */
+ 	zram_meta_free(zram, disksize);
+ 	memset(&zram->stats, 0, sizeof(zram->stats));
++#ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
++	zram->first_time = zram->last_time = 0;
++	atomic64_set(&zram->avg_size, 0);
++#endif
+ 	zcomp_destroy(comp);
+ 	reset_bdev(zram);
+ 	up_write(&zram->init_lock);
+@@ -2752,9 +2776,6 @@
+ 		err = PTR_ERR(comp);
+ 		goto out_free_meta;
+ 	}
+-#ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
+-	zram->first_time = zram->last_time = 0;
+-#endif
+ 	zram->comp = comp;
+ 	zram->disksize = disksize;
+ 	set_capacity(zram->disk, zram->disksize >> SECTOR_SHIFT);

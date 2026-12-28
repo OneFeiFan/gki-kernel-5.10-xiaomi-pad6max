@@ -706,7 +706,7 @@ static loff_t ovl_copyfile(struct file *file_in, loff_t pos_in,
 	if (unlikely(inode_in->i_sb != inode_out->i_sb)) {
 		old_cred = ovl_override_creds(inode_in->i_sb);
 		ret = rw_verify_area(READ, real_in.file, &pos_in, len);
-		revert_creds(old_cred);
+		ovl_revert_creds(inode_in->i_sb, old_cred);
 		if (unlikely(ret)) {
 			fdput(real_in);
 			fdput(real_out);

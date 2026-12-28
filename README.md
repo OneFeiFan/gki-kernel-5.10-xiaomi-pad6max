@@ -1,8 +1,12 @@
 # yudi GKI 5.10
 
+**FKI 开发候选 · 尚未实机验收**　`source/` 由 `82bdfaa2874b02ff07b61e857a7db7f73cc58c2d` 和[修复清单](patches/fixes/series.json)中的 72 份通用修复及 1 份 FKI 专用修复生成。源码已含这些改动。重建使用 `python3 -B tools/patch_series.py fki --fixes`，需取得两个原始分支的提交历史。
+
+[实机独立启动版](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/tree/2fdb9dd02aa4ade4bdd9fb9103ab61c237888c43)另有四处内存改动。若要复现实机 boot，请直接使用该版本。[Android 开发版](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/tree/5db9ef9b0e9bfd1eea8884a93f790285efebc8e4)保留通用修复和完整工具。下文为 Android 通用说明。
+
 小米平板 6 Max（yudi，骁龙 8+ Gen 1）的 GKI 内核，基于 Android 通用内核 android12-5.10（Linux 5.10.272）。
 
-它和原厂内核的模块接口（KMI）完全兼容：vendor 分区里的驱动模块原样加载，只需刷入 boot 分区。在此之上，它加入了容器、Wine 和内存管理方面的功能。
+已发布的 Android r17 可使用原厂 vendor 分区里的驱动。当前修复版沿用对应的 KMI 基线，实机加载与功能仍待验证。
 
 ## 功能
 
@@ -19,18 +23,20 @@
 
 - 设备：小米平板 6 Max 14（yudi）。
 - 系统：在 HyperOS 3（Android 16）上使用。设备 vendor 分区来自原厂 OS3.0.6.0。
-- Root：每个版本提供两个镜像，一个集成 KernelSU，一个不带 root。两者内核相同，只有 ramdisk 不同。
+- 普通 Android 版提供带 KernelSU 和不带 root 的两种镜像。两者内核相同，只有 ramdisk 不同。
 
 ## 安装
 
-1. 从 [Releases](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/releases) 下载镜像：`*-ksu.img` 带 KernelSU，`*-noroot.img` 不带 root。
+日常使用请选 [Android 版](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/releases/tag/kernel-2026-11-01-r17) 的启动镜像。带 `fki` 的开发镜像为 macOS 访客预留内存，依赖特定设备配置，详见[宿主内核说明](https://github.com/OneFeiFan/yudi-macos-xnu/blob/main/docs/KERNEL.md)。
+
+1. 从 [Releases](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/releases) 下载镜像。`*-ksu.img` 带 KernelSU，`*-noroot.img` 不带 root。
 2. 先备份当前的 boot 分区，回退时要用。
 3. 刷入当前启动槽位的 boot 分区：
 
    ```sh
    adb reboot bootloader
    fastboot getvar current-slot          # 输出 a 或 b
-   fastboot flash boot_a yudi-5.10.272-<日期>-ksu.img   # 槽位是 b 时改为 boot_b
+   fastboot flash boot_a yudi-5.10.272-20261101-r17-ksu.img   # 按实际槽位和文件名调整
    fastboot reboot
    ```
 
@@ -40,7 +46,7 @@
 
 ## 构建
 
-源码在 `source/`，是在基线上应用全部补丁后的完整内核树。补丁本身在 `patches/`。构建和打包镜像的方法见 [docs/building.md](docs/building.md)，发布前的检查见 [docs/verification.md](docs/verification.md)。
+`source/` 是包含[发布后修复](patches/fixes/README.md)的普通 Android 完整源码。编译修复版用 `tools/build-kernel.sh --fixes android 新目录` 或 `tools/build-kernel.sh --fixes fki 新目录`。复现 r17 与 FKI pre.2 时使用 `--from-patches android-r17` 和 `--from-patches fki`。详见[补丁说明](patches/README.md)、[构建与打包](docs/building.md)及[验证](docs/verification.md)。
 
 ## 文档
 
@@ -49,7 +55,7 @@
 | [CHANGELOG.md](CHANGELOG.md) | 各版本的改动 |
 | [docs/features.md](docs/features.md) | 功能说明、默认值和开关 |
 | [docs/known-issues.md](docs/known-issues.md) | 已知问题和尚未充分验证的改动 |
-| [docs/building.md](docs/building.md) | 构建内核、打包 boot 镜像 |
+| [docs/building.md](docs/building.md) | 构建普通 Android 或 FKI、复现 r17 与 pre.2、打包 boot 镜像 |
 | [docs/verification.md](docs/verification.md) | KMI 门禁和设备上的测试 |
 | [patches/README.md](patches/README.md) | 补丁的组织方式、依赖和列表 |
 | [docs/writing-guide.md](docs/writing-guide.md) | 维护文档时的写作规范 |

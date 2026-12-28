@@ -22,7 +22,7 @@ stays at 7298 symbols with zero CRC differences.
 Origin: ztc1997/android_gki_kernel_5.10_common 的整串 zstd 回移：4e9874343c55、d83083373fe8、9c4700692567、2312ac6d38b9、3335cadb1226、0903afbc37cc、6f4bbf8390e8、0f068a5a2f91、f07579a9cc72、166b4f8e393f、03ad46f97d29、d7dc4f4f1ff5、a1bc56cbb7c8、034573f5935b、2db03079c91d（lib/zstd 与 ztc 树逐字一致；未带 ztc 的 crypto 压缩级别参数）
 Upstream-Status: Backport
 KABI: none（zstd 符号不在 KMI 白名单，未导出）
-Depends-On: 0015 lz4k/lz4kd codecs（lib/Kconfig 上下文）
+Depends-On: none
 Tested-On: yudi 5.10.272（2026-10-30，r3 ksu）：开机正常、422 个模块无 CRC 不符、zram 切到 zstd 后 32MB 读写 md5 一致
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
@@ -5475,8 +5475,7 @@ diff --git a/lib/Kconfig b/lib/Kconfig
 index 04e6a7c43..959b1c74a 100644
 --- a/lib/Kconfig
 +++ b/lib/Kconfig
-@@ -323,12 +323,16 @@ config LZ4KD_COMPRESS
- config LZ4KD_DECOMPRESS
+@@ -324,11 +324,15 @@
  	tristate
  
 -config ZSTD_COMPRESS

@@ -30,6 +30,17 @@ config SW_SYNC
 	  WARNING: improper use of this can result in deadlocking kernel
 	  drivers from userspace. Intended for test and debug only.
 
+config YUDI_MI_SW_SYNC
+	bool "Yudi mi_sw_sync compatibility device"
+	depends on ARM64
+	depends on SYNC_FILE && !SW_SYNC
+	default n
+	help
+	  Expose a private software timeline per open of /dev/mi_sw_sync.
+	  Use this only with a verified Android client and device policy.
+	  Giving untrusted callers control of fences can stall drivers.
+	  This device is independent of debugfs. If unsure, say N.
+
 config UDMABUF
 	bool "userspace dmabuf misc driver"
 	default n

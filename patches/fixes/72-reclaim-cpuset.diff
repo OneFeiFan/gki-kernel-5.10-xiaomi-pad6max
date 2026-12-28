@@ -1,0 +1,80 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1938,6 +1938,7 @@
+ 
+ struct file_reclaim_sched {
+ 	cpumask_t saved;
++	cpumask_t applied;
+ 	bool dedicated;
+ 	bool affinity;
+ 	bool fifo;
+@@ -1946,11 +1947,28 @@
+ 	bool failed;
+ };
+ 
++/* Recheck after migration, as in sched_setaffinity(). */
++static bool file_reclaim_bind(cpumask_t *target)
++{
++	cpumask_t allowed;
++
++	for (;;) {
++		if (set_cpus_allowed_ptr(current, target))
++			return false;
++		cpuset_cpus_allowed(current, &allowed);
++		if (cpumask_subset(target, &allowed))
++			return true;
++		/* A concurrent cpuset change takes precedence over the hint. */
++		if (!cpumask_and(target, target, &allowed))
++			cpumask_copy(target, &allowed);
++	}
++}
++
+ /*
+  * Compare hardware maxima rather than transient policy limits. Exclude
+  * all tied peaks. Missing data or a uniform cluster leaves affinity alone.
+  */
+-static bool file_reclaim_affinity(cpumask_t *saved)
++static bool file_reclaim_affinity(cpumask_t *saved, cpumask_t *applied)
+ {
+ 	cpumask_t lower;
+ 	unsigned int peak = 0;
+@@ -1975,7 +1993,10 @@
+ 		if (freq == peak)
+ 			cpumask_clear_cpu(cpu, &lower);
+ 	}
+-	return !cpumask_empty(&lower) && !set_cpus_allowed_ptr(current, &lower);
++	if (cpumask_empty(&lower) || !cpumask_equal(saved, current->cpus_ptr))
++		return false;
++	cpumask_copy(applied, &lower);
++	return file_reclaim_bind(applied);
+ }
+ 
+ static void file_reclaim_enter(struct file_reclaim_queue *q,
+@@ -1989,7 +2010,7 @@
+ 		return;
+ 	state->want_affinity = READ_ONCE(async_avoid_high);
+ 	if (state->want_affinity)
+-		state->affinity = file_reclaim_affinity(&state->saved);
++		state->affinity = file_reclaim_affinity(&state->saved, &state->applied);
+ 
+ 	/* Limit FIFO requests by batch size and cooldown. */
+ 	state->want_fifo = READ_ONCE(async_fifo);
+@@ -2012,12 +2033,14 @@
+ 			state->failed = true;
+ 		}
+ 	}
+-	if (state->affinity) {
++	/* Do not overwrite a new binding installed during this batch. */
++	if (state->affinity && cpumask_equal(current->cpus_ptr, &state->applied)) {
+ 		cpumask_t allowed;
+ 
+ 		cpuset_cpus_allowed(current, &allowed);
+-		cpumask_and(&allowed, &allowed, &state->saved);
+-		if (cpumask_empty(&allowed) || set_cpus_allowed_ptr(current, &allowed))
++		if (!cpumask_and(&allowed, &allowed, &state->saved))
++			return;
++		if (!file_reclaim_bind(&allowed))
+ 			state->failed = true;
+ 	}
+ }

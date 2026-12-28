@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneFeiFan <3022504358@qq.com>
+Date: Thu, 29 Oct 2026 01:52:55 +0800
+Subject: [PATCH] arm64: enable KSM
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Enable KSM in gki_defconfig.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+
+Origin: 本地配置
+Upstream-Status: Not-Applicable
+KABI: none
+Depends-On: none
+Notes: r17 0003 拆分为独立导入项 0003a
+Tested-On: yudi 5.10.272（原完整系列，拆分后未单独上机）
+---
+diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+--- a/arch/arm64/configs/gki_defconfig
++++ b/arch/arm64/configs/gki_defconfig
+@@ -119,6 +119,8 @@ CONFIG_MEMORY_HOTREMOVE=y
+ CONFIG_DEFAULT_MMAP_MIN_ADDR=32768
+ CONFIG_TRANSPARENT_HUGEPAGE=y
+ CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
++# yudi: KSM
++CONFIG_KSM=y
+ CONFIG_CLEANCACHE=y
+ CONFIG_CMA=y
+ CONFIG_CMA_DEBUGFS=y

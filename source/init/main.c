@@ -1008,8 +1008,10 @@ asmlinkage __visible void __init __no_sanitize_address start_kernel(void)
 	cgroup_init();
 	taskstats_init_early();
 	delayacct_init();
-	init_sync_kmem_pool();
-	init_dma_buf_kmem_pool();
+	if (IS_ENABLED(CONFIG_SYNC_FILE))
+		init_sync_kmem_pool();
+	if (IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+		init_dma_buf_kmem_pool();
 
 	acpi_subsystem_init();
 	arch_post_acpi_subsys_init();

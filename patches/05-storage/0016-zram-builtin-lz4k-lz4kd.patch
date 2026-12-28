@@ -13,7 +13,7 @@ allow any compressing backend in the zram Kconfig.
 
 Built-in zram replaces the vendor zram.ko/zsmalloc.ko, so the zram
 driver is ours to maintain; Xiaomi's ExtM is added on top in
-xiaomi/0027. Carry the built-in module blacklist here: a module named on
+xiaomi/0047. Carry the built-in module blacklist here: a module named on
 the module_blacklist= command line returns -EPERM, while a vendor module
 shadowed by a built-in driver (zram, zsmalloc, lzo/lzo_rle) is skipped
 with a log line and returns 0. Each blacklist entry only exists when the

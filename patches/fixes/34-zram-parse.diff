@@ -1,0 +1,34 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -777,7 +777,7 @@
+ 	char *argbuf, *args, *arg;
+ 	bool ret = false;
+ 
+-	args = argbuf = kstrndup(buf, 32, GFP_KERNEL);
++	args = argbuf = kstrndup(buf, PAGE_SIZE, GFP_KERNEL);
+ 	if (!args)
+ 		return false;
+ 
+@@ -1897,7 +1897,9 @@
+ 	char *arg, *args, *arg_buf;
+ 	unsigned int time_nr, i;
+ 
+-	args = arg_buf = kstrndup(buf, 32, GFP_KERNEL);
++	args = arg_buf = kstrndup(buf, len, GFP_KERNEL);
++	if (!arg_buf)
++		return -ENOMEM;
+ 	arg = strsep(&args, " ");
+ 	if (!arg || kstrtouint(arg, 10, &time_nr))
+ 		goto free_arg_buf;
+@@ -1906,6 +1908,10 @@
+ 		ret = 0;
+ 		goto free_arg_buf;
+ 	}
++
++	/* Each threshold needs at least a space and one digit. */
++	if (time_nr > len / 2)
++		goto free_arg_buf;
+ 
+ 	time_list = kmalloc_array(time_nr,
+ 				sizeof(*time_list), GFP_KERNEL);
