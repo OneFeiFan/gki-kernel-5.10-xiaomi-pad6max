@@ -1,0 +1,18 @@
+{
+  "changes": {
+    "android/abi_gki_aarch64_fki": "c8d64a7ad83d67e0453068627d18d41432d496fb1e81c78bed9ae2cc77c34c64",
+    "drivers/fki/fki_fill.h": "330495e857e82d477f9c14ac8bd6ae5e436e35d6b70ca4391667ab5dbdf6d960",
+    "drivers/fki/fki_main.c": "a9cf3f1a00ef2b6c31b75fac0a966e2f8e643878a5d5b482f59eb30cebf032bc",
+    "include/linux/fki.h": "5d02615a2c008ba1de7db08f0f9ad0b8d18527af78380773138b68b4836820f5"
+  },
+  "commit": "82bdfaa2874b02ff07b61e857a7db7f73cc58c2d",
+  "inputs": {
+    "android/abi_gki_aarch64_fki": "8f6929644c39adb3ab01bbd74002d7d146913272dfa4579809e675f1e492c470",
+    "drivers/fki/fki_main.c": "a9f41bc2bff0283188fed283e8efa2b94ccb3d32804222df9063eeac31f61f60",
+    "include/linux/fki.h": "330b6818570fd95d6bde479689138784dd6d3a7655ff82ae0d04fd0a7ce594c3",
+    "mm/page_alloc.c": "b932b5fa05965a8570526f6439c859cb8a09c7311046469918aa812b9c11cd51",
+    "mm/page_isolation.c": "8435ec2753a357c04aff1bef95e058a500925de23aecdfb2d367e780f43e256e"
+  },
+  "project": "3c2fe1a44b7b182159a6f74b85adf01f9253067160598ba9a0ba4797a08b8036",
+  "tree": "184047967221470b04117d2280283edbbb1ad917"
+}

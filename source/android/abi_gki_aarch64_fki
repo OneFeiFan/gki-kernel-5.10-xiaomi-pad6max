@@ -4,6 +4,7 @@
   fki_blob_get
   fki_blob_put
   fki_contig_alloc
+  fki_contig_fill
   fki_contig_free
   fki_counter
   fki_counter_frequency

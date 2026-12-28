@@ -650,6 +650,8 @@ void fki_contig_free(struct fki_region *r)
 }
 EXPORT_SYMBOL(fki_contig_free);
 
+#include "fki_fill.h"
+
 #if CONFIG_PGTABLE_LEVELS == 3
 /*
  * With 39-bit kernel VAs the foreign window [FKI_WINDOW_LO, FKI_WINDOW_HI) (L1 entries 384-495, XNU's

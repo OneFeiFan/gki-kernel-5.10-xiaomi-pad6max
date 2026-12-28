@@ -1,5 +1,12 @@
 # yudi GKI 5.10
 
+**独立启动实机源码 · 2026-12-28**　此分支的 `source/` 已包含 `fki_contig_fill`。基线为 `82bdfaa2874b02ff07b61e857a7db7f73cc58c2d`。下方原有发布说明只适用于历史版本。
+
+- 对应内核 Image 的 SHA-256 为 `89829edda3db334ec2743d43a00a47129a832955cbc117dc5ae0b2606801f145`，设备 boot.img 的 SHA-256 为 `691f9d1764982f967a3b10fdd22fb6bee003abcd0029d0c3cdd7d996227b74a2`。启动镜像还取决于本机 ramdisk 和启动参数。
+- [四处改动](patches/rec-fit/0001-fki-contig-fill.patch)供基线仓库根目录重放一次。当前分支请直接使用源码，勿叠加补丁或再次执行 host.py。另见[输入及输出](patches/rec-fit/fit.json)和[构建摘要](patches/rec-fit/kernel.sha256)。
+- 从基线重建请看[构建步骤](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-FIT.md)、[生成器](https://github.com/OneFeiFan/yudi-macos-xnu/tree/c41dace20482c38afbd84af006dd19f6cf226a50/tools/boot-menu/memory/fit)和[实机记录](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-FIT-START.md)。[运行包记录](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-WIFI-CONNECTION.md)列出了联网限制。
+- 本版本独立于 pre.2 和开发中的 73 份修复。此处只提供源码和摘要，未发布可刷镜像。
+
 小米平板 6 Max（yudi，骁龙 8+ Gen 1）的 GKI 内核，基于 Android 通用内核 android12-5.10（Linux 5.10.272）。
 
 它和原厂内核的模块接口（KMI）完全兼容：vendor 分区里的驱动模块原样加载，只需刷入 boot 分区。在此之上，它加入了容器、Wine 和内存管理方面的功能。
