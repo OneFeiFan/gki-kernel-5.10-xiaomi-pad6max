@@ -103,16 +103,17 @@ python3 -B tools/behavior-tests/run.py "$work/fixed-android" "$work/fixed-fki" z
 - 比较同一场景同一指标。对越小越好的时延 T，组合比最佳单项更好要求 `T11 < min(T10, T01)`。若两项单独都有收益，按绝对时延减少量判断是否达到相加，检查 `T10 + T01 - T00 - T11` 是否非负。先报告各组原始值和波动，接近噪声时保留未定。不同量纲或百分位的改善不能直接相加。
 - 若无实际命中、回退异常、计数不闭合或出现持续卡顿，先定位功能问题。组合没有稳定优于最佳单项，或增加明显的尾延迟、发热、能耗、写回量时，保留更简单的组合。关掉运行开关仍有内建对象和少量代码开销，不能替代与整套移植前镜像的版本对照。
 
-## 核对两个分支的源码
+## 核对 Android 和 FKI 源码
 
-以下命令用于核对两个历史提交。检查读取提交，忽略尚未提交的文件。当前修复版另用 `tools/patch_series.py android --fixes` 与 `tools/patch_series.py fki --fixes`。若将来同步两个分支，还需在新 FKI 提交中刷新 `patches/yudi-fki-gki-5.10.272.patch` 并核对完整树。
+从完整克隆执行以下检查。第一条命令读取[补丁清单](../patches/series.json)固定的 Android r17 和 FKI pre.2 提交，将宿主补丁应用到临时索引中，再对比整棵源码树。后两条命令分别重放开发版修复。
 
 ~~~bash
-git fetch origin
-tools/check-fki-source.sh origin/pad6max origin/codex/yudi-fki-5.10.272
+tools/check-fki-source.sh
+python3 -B tools/patch_series.py android --fixes
+python3 -B tools/patch_series.py fki --fixes
 ~~~
 
-检查本地提交可将两个参数换成本地分支名。补丁应用失败或树 ID 不同都需要核对基线和差异。若 FKI 暂时固定在旧版，明确传入对应的 Android 提交。这个检查不会将新提交自动同步到另一分支。
+要检查其他配套历史提交，可向第一条命令依次传入 Android 和 FKI 提交号。FKI 提交须包含对应的 `patches/yudi-fki-gki-5.10.272.patch`。`codex/yudi-fki-rec` 上的实机源码另含 REC 内存改动，按该分支的构建说明核对。
 
 ## 核对构建产物
 

@@ -15,7 +15,7 @@
 - [moon-state](moon-state/README.md) 采集同一启动内的只读统计，用主机 Python 对照累计值和配置变化。
 - [prepare-build.sh](prepare-build.sh) 只负责导出提交和准备 ACK 脚本。单独执行时不会创建隔离环境或还原历史归档时间。
 - `python3 -B tools/ack.py check "$ACK_ROOT"` 按 [ack-lock.json](ack-lock.json) 核对七项构建输入。用 `fetch` 获取缺失目录，支持 `--cache` 和 `--offline`。
-- `tools/check-fki-source.sh [ANDROID_REF] [FKI_REF]` 检查普通版源码加 FKI 补丁是否与目标提交的源码完全一致。
+- `tools/check-fki-source.sh [ANDROID_REF] [FKI_REF]` 检查普通版源码加 FKI 补丁是否与目标提交的源码完全一致。省略参数时使用 `patches/series.json` 固定的 Android r17 和 FKI pre.2 提交。
 - `bash tools/bisect_configs.sh 新目录 [厂商模块目录]` 在独立的安卓源码副本中逐组编译配置并检查 CRC。每组有自己的输出目录。默认读取同级工作区的 `kernel-sources/work/images/vendor_boot/root/lib/modules`。
 - `bash tools/gencrc.sh 标签 kernel/module "" 构建目录/out/common` 从可信的本地 Kbuild 命令提取预处理结果。第三个参数可指定替代源码树。可通过 `CLANG` 和 `GENCRC_DIR` 指定编译器和输出位置。
 - `python3 tools/gen_config_map.py defconfig_append 构建配置 Docker检查文本 新报告.md` 读取显式提供的参考配置、`.config` 和 `docker-check-config.sh` 的文本输出，写入新报告。原参考配置需另行提供。

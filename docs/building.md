@@ -6,7 +6,7 @@
 
 ### 普通安卓与 FKI
 
-`pad6max` 的 `source/` 跟踪普通 Android 修复版。FKI pre.2 的源码和宿主补丁来自同仓 `codex/yudi-fki-5.10.272` 的指定提交，后续改动在默认分支的 [fixes](../patches/fixes/README.md) 维护。用默认分支的工具即可构建两个修复版与两个发布版，无需切换分支或手工追加宿主补丁。
+`pad6max` 的 `source/` 跟踪普通 Android 修复版。FKI pre.2 的源码和宿主补丁来自[清单](../patches/series.json)固定的 `82bdfaa28` 提交，该提交保留在 `codex/yudi-fki-rec` 的历史中。开发版修复在默认分支的 [fixes](../patches/fixes/README.md) 维护。用默认分支的工具即可构建两个修复版与两个发布版，无需切换分支或手工追加宿主补丁。
 
 ### 获取固定版本的工具
 

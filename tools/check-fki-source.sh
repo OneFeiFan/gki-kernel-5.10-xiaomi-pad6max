@@ -11,8 +11,14 @@ resolve() {
     git rev-parse --verify --quiet --end-of-options "$ref^{commit}" ||
         git rev-parse --verify --end-of-options "refs/remotes/origin/$ref^{commit}"
 }
-base=$(resolve "${1:-pad6max}")
-host=$(resolve "${2:-codex/yudi-fki-5.10.272}")
+# Keep the historical comparison independent of moving branch tips.
+pinned() {
+    python3 -c 'import json, sys
+with open("patches/series.json", encoding="utf-8") as f:
+    print(json.load(f)[sys.argv[1]])' "$1"
+}
+base=$(resolve "${1:-$(pinned android_commit)}")
+host=$(resolve "${2:-$(pinned fki_commit)}")
 expected=$(git rev-parse "$host:source")
 tmp=$(mktemp -d)
 trap 'rm -f -- "$tmp/index" "$tmp/index.lock"; rmdir -- "$tmp"' EXIT
