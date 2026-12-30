@@ -4,7 +4,7 @@
 
 ## r17（2026-11-01，本地构建）
 
-- 补丁按功能合并：103 个合并为 48 个（通用 46 个，小米 2 个），编号与目录顺序一致。合并前后的源码完全相同。新旧编号对照见 [patches/RENUMBER-r17.md](patches/RENUMBER-r17.md)。
+- 补丁按功能合并：103 个合并为 48 个（通用 46 个，小米 2 个），编号与目录顺序一致。合并前后的源码完全相同。新旧编号对照见 [patches/RENUMBER-r17.md](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/blob/fc0dfd53e5c2d0d140e3d3d88a7885e84686f4d1/patches/RENUMBER-r17.md)。
 - le9uo：触发 OOM 兜底时，如果匿名页无法换出（没有可用的 swap，或本次回收不允许换出），只扫描文件页。
 
 验证：48 个补丁重放后的源码与合并前一致；7298 个导出符号无缺失，CRC 无差异，vendor_boot 和 vendor_dlkm 的 670 个模块全部可以加载。设备已刷入 r17 并正常开机。r17 未发布到 Releases。

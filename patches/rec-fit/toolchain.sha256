@@ -1,0 +1,3 @@
+7207258eed5fa9cd46662bc2011e5424b4d5864e27723c46f15ec80577e18b01  build/build.sh
+76c12fe9c6cf83dae7a92d0011c5236722ceaf20d39311e1886b275761e5bf03  build/_setup_env.sh
+5c190576d99caae4d351993a8160c092e3fe07c469fbdf6f7e36a4a9ca7c2dc5  prebuilts-master/clang/host/linux-x86/clang-r416183b/bin/clang-12

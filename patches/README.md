@@ -1,50 +1,10 @@
-# 补丁
+# FKI 源码来源
 
-基线是 ACK `android12-5.10-lts` 的 `8059ae219630`（2026-10-24，Linux 5.10.272）。
+当前以本分支提交内的 `source/` 为唯一构建输入。实机源码由 FKI 基线 `82bdfaa2874b02ff07b61e857a7db7f73cc58c2d` 与 [FIT 增量](rec-fit/0001-fki-contig-fill.patch)组成。[生成回执](rec-fit/fit.json)中的 commit 和 tree 描述增量应用前的基线。不要对当前源码再次应用此补丁。
 
-| 系列 | 补丁数 | 应用后的源码树 |
-| --- | --- | --- |
-| `series` | 46 | `f2545102b9ea16eb087e81a0b0f50770173d0063` |
-| `series.xiaomi` | 48 | `2eaa32fda05643fb9672a89502f46d6b48567141`，即仓库里的 `source/` |
+目录下通用 Android 功能补丁保留作者、许可和移植来源，供查阅。旧的普通版系列选择器与单独 FKI 补丁已撤下。完整构建步骤见[原生宿主构建](../docs/building.md)。
 
-`series` 是通用补丁，`series.xiaomi` 在其后加上只适用于小米设备的两个补丁。yudi 用的是 `series.xiaomi`。
-
-## 应用
-
-```sh
-cd common
-git checkout 8059ae219630
-PATCHES=/path/to/gki-yudi/patches
-while read p; do git am "$PATCHES/$p"; done < "$PATCHES/series.xiaomi"
-```
-
-只想看改动、不建提交时，把 `git am` 换成 `git apply`。
-
-## 组织方式
-
-一个功能一个补丁。属于同一功能的多个上游提交合并在同一个补丁里，补丁说明列出它包含的原始提交，并在末尾附上这些提交的原始说明。f2fs 的上游修正例外，每个修正单独一个补丁，以后基线自带了某个修正时可以直接删掉。
-
-补丁编号就是应用顺序，也和目录顺序一致：`00-platform` 到 `16-rcu`，最后是 `xiaomi/`。
-
-每个补丁自带它需要的 `gki_defconfig` 选项，写在原厂对应选项的后面，用 `# yudi:` 注释标出。因为选项不再按 savedefconfig 的顺序排列，0001 关闭了 `check_defconfig`。
-
-补丁说明头的字段（`Origin`、`Upstream-Status`、`KABI`、`Depends-On`、`Notes`、`Tested-On`）写明出处、与来源的差异、KABI 预留字段的占用、依赖和验证范围。格式见 [docs/writing-guide.md](../docs/writing-guide.md)。
-
-## 依赖
-
-除下表外，任何一个补丁都可以单独去掉，其余补丁照样能打上。这是逐个去掉 48 个补丁实测得出的。
-
-| 补丁 | 依赖 | 原因 |
-| --- | --- | --- |
-| 0009 futex_waitv | 0008 epoll_pwait2 | 共用系统调用表 |
-| 0025 zstd | 0015 LZ4K/LZ4KD | 修改了同一处 `lib/Kconfig` |
-| 0042 f2fs 零长度区段 | 0041 f2fs 区段映射 | 基于 0041 的改动 |
-| 0048 内存冻结 | 0047 ExtM | 同一个驱动 |
-| 0047 ExtM | 0016、0017 | 需要内建 zram 和 `ZRAM_WRITEBACK`，补丁本身可以单独打上 |
-
-另外，0005 的 `NET_CLS_CGROUP` 依赖 0004 的 `CGROUP_NET_CLASSID`；去掉 0004 时，Kconfig 会自动去掉它。
-
-## 列表
+## 通用功能的历史来源
 
 | 序号 | 补丁 | 内容 | r16 编号 |
 | --- | --- | --- | --- |
@@ -97,4 +57,4 @@ while read p; do git am "$PATCHES/$p"; done < "$PATCHES/series.xiaomi"
 | 0047 | `xiaomi/0047-zram-xiaomi-extm.patch` | 小米 ExtM zram：分批写回、按时间老化、低压缩率优先写回、页面寿命与大小统计、SIGUSR1 中止写回；含 memcg 文件注册位置修复 | 0027、0029 |
 | 0048 | `xiaomi/0048-zram-xiaomi-memory-freeze.patch` | 小米内存冻结（mfz）写回策略：按 memcg 打标、`mfz_enable`（默认 1）、`mfz_disk_quota`、`mfz_compr_data_size`、`mfz_idle_stat`、`bd_stat` 多三列；memcg 文件 5.10 与 6.6 两套名字 | 0028、0030 |
 
-各功能的说明见 [docs/features.md](../docs/features.md)。r16 的旧编号和新编号的完整对照见 [RENUMBER-r17.md](RENUMBER-r17.md)。
+各功能的说明见 [docs/features.md](../docs/features.md)。r16 的旧编号和新编号的完整对照见 [RENUMBER-r17.md](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/blob/fc0dfd53e5c2d0d140e3d3d88a7885e84686f4d1/patches/RENUMBER-r17.md)。

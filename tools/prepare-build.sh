@@ -1,82 +1,57 @@
 #!/usr/bin/env bash
-# Prepare a fresh, disposable ACK build root. Never build inside a checkout.
+# Export only the complete, already projected FKI source for native REC.
 set -euo pipefail
-usage() {
-    echo "Usage: $0 {android|android-r17|fki} NEW_DIRECTORY [REVISION]" >&2
-    exit 2
-}
-[[ $# == 2 || $# == 3 ]] || usage
-[[ -n $2 ]] || usage
-repo=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+umask 077
+fail() { echo "$*" >&2; exit 1; }
+usage() { fail "Usage: $0 --check | fki NEW_ACK_DIR/src"; }
+case "$#:${1:-}" in 1:--check|2:fki) ;; *) usage;; esac
+[[ ${YUDI_FROM_PATCHES:-0} == 0 && ${YUDI_FIXES:-0} == 0 ]] || fail "Use the recorded FKI source directly."
+repo=$(cd "$(dirname "$(realpath -e "$0")")/.." && pwd)
+caller=$PWD
+cd "$repo"
+rev=$(git rev-parse HEAD)
+tree=$(git rev-parse "$rev:source")
+[[ $tree == 509b5da331751eb8011e78de4034c5aadc310d9b ]] || fail "Unexpected FKI source tree."
+changes=$(git status --porcelain=v1 --untracked-files=all -- source)
+[[ -z $changes ]] || fail "Uncommitted kernel sources."
+fit=$repo/patches/rec-fit
+printf '%s  %s\n' 76a98318b2afe229e727c3bea253eea5aefc6b3a39fb5cec5f651a53a4f6a4ef "$fit/fit.json" \
+  14d993f2f53f2aca83c336ce99d3124a22b4122d84229fc7c21cb07d56bffddc "$fit/kernel.sha256" | sha256sum --quiet -c -
+if [[ $1 == --check ]]; then
+    echo "YUDI_FKI_SOURCE $tree"
+    exit 0
+fi
+
+cd "$caller"
 ack=$(realpath -e "${ACK_ROOT:-$repo/../kernel-sources/ack-5.10}")
-requested=$1
-fixes=${YUDI_FIXES:-0}
-if [[ $fixes == 1 && ( ${YUDI_FROM_PATCHES:-0} != 1 || $1 == android-r17 || $# != 2 ) ]]; then usage; fi
-case $1 in
-    android)
-        default=pad6max
-        if [[ ${YUDI_FROM_PATCHES:-0} == 1 ]]; then default=3ab5ff9b73489062ddcd7dc284e972aa6510c2b1; fi
-        ;;
-    android-r17)
-        [[ $# == 2 ]] || usage
-        requested=android
-        default=3ab5ff9b73489062ddcd7dc284e972aa6510c2b1
-        ;;
-    fki) default=82bdfaa2874b02ff07b61e857a7db7f73cc58c2d ;;
-    *) usage ;;
-esac
-rev=$(git -C "$repo" rev-parse --verify --end-of-options "${3:-$default}^{commit}")
-tree=$(git -C "$repo" rev-parse --verify "$rev:source")
-if [[ $rev == "$(git -C "$repo" rev-parse HEAD)" && -n $(git -C "$repo" status --porcelain -- source/) ]]; then
-    echo "source/ has local changes. This command exports commits only." >&2
-    exit 1
-fi
-mode=android
-if git -C "$repo" show "$tree:arch/arm64/configs/gki_defconfig" | grep -x 'CONFIG_FKI=y' >/dev/null; then
-    mode=fki
-fi
-[[ $mode == "$requested" ]] || { echo "Revision is for $mode, requested $1" >&2; exit 1; }
-for f in build/build.sh build/_setup_env.sh prebuilts prebuilts-master/clang/host/linux-x86/clang-r416183b/bin/clang tools; do
-    [[ -e "$ack/$f" ]] || { echo "Missing $ack/$f" >&2; exit 1; }
+[[ -n $2 && ! -L $2 ]] || usage
+target=$(realpath -m -- "$2")
+parent=$(dirname -- "$target")
+[[ $target == */src && $parent != "$repo" && $parent/ != "$repo/"* &&
+   $target != *[[:space:]]* && ! -e $target && ! -L $target ]] || usage
+for name in fit.json out; do
+    [[ ! -e "$parent/$name" && ! -L "$parent/$name" ]] || fail "Use a fresh ACK directory."
 done
-epoch=$(git -C "$repo" log -1 --format=%ct "$rev")
-if [[ $1 == android-r17 ]]; then
-    epoch=1793510026
-elif [[ $rev == 82bdfaa2874b02ff07b61e857a7db7f73cc58c2d ]]; then
-    epoch=1796832828
-fi
-dest=$(realpath -m -- "$2")
-[[ $dest != *[[:space:]]* && "$dest/" != "$repo/"* && ! -L "$2" ]] || {
-    echo 'Use a new path outside the repository without spaces or a symlink.' >&2
-    exit 2
-}
-mkdir -- "$dest"
-cd "$dest"
-if [[ ${YUDI_FROM_PATCHES:-0} == 1 ]]; then
-    extra=()
-    if [[ $fixes == 1 ]]; then
-        extra+=(--fixes)
-        read -r tree epoch < <(python3 -B -c '
-import json, sys
-m = json.load(open(sys.argv[1]))
-print(m["trees"][sys.argv[2]], m["epoch"])' "$repo/patches/fixes/series.json" "$mode")
-    fi
-    if [[ -d /ack-git ]]; then extra+=(--ack-repo /ack-git); fi
-    python3 -B "$repo/tools/patch_series.py" "$mode" "${extra[@]}" \
-        --expect-tree "$tree" --export "$dest/common"
-else
-    mkdir common
-    git -C "$repo" archive "$tree" | tar -xf - -C common
-fi
+for name in build/build.sh build/_setup_env.sh prebuilts prebuilts-master/clang/host/linux-x86/clang-r416183b/bin/clang tools; do
+    [[ -e "$ack/$name" ]] || fail "Missing ACK input $name"
+done
+mkdir -p -- "$parent"
+mkdir -- "$target"
+cd "$target"
+mkdir common
+git -C "$repo" archive "$tree" | tar -xf - -C common
 : > common/.scmversion
 cp -a "$(realpath -e "$ack/build")" build
-for f in prebuilts prebuilts-master tools; do ln -s "$(realpath -e "$ack/$f")" "$f"; done
-# ACK derives the timestamp from git inside common/. An exported tree has no .git.
-grep -Fx 'export SOURCE_DATE_EPOCH=$(git -C ${ROOT_DIR}/${KERNEL_DIR} log -1 --pretty=%ct)' build/_setup_env.sh >/dev/null ||
-    { echo "Unexpected ACK _setup_env.sh, check SOURCE_DATE_EPOCH" >&2; exit 1; }
+for name in prebuilts prebuilts-master tools; do ln -s "$(realpath -e "$ack/$name")" "$name"; done
+# Exported common/ has no .git. Keep the epoch used for the tablet kernel.
+test -f build/_setup_env.sh && test ! -L build/_setup_env.sh || fail "Invalid ACK environment"
+grep -Fx 'export SOURCE_DATE_EPOCH=$(git -C ${ROOT_DIR}/${KERNEL_DIR} log -1 --pretty=%ct)' build/_setup_env.sh >/dev/null
 sed -i 's/^export SOURCE_DATE_EPOCH=.*/export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:?Set an explicit source date for this release archive}/' build/_setup_env.sh
+sha256sum -c "$fit/toolchain.sha256"
+cp "$fit/toolchain.sha256" toolchain.sha256
 printf '%s\n' "$rev" > SOURCE-REVISION
 printf '%s\n' "$tree" > source-tree
-printf '%s\n' "$epoch" > source-epoch
-sha256sum build/build.sh build/_setup_env.sh prebuilts-master/clang/host/linux-x86/clang-r416183b/bin/clang-12 > toolchain.sha256
-printf 'Prepared %s %s in %s\n' "$mode" "$rev" "$dest"
+printf '%s\n' 1796832828 > source-epoch
+# Preserve the original projection receipt for the module builder. Publish last.
+(set -C; cat "$fit/fit.json" > "$parent/fit.json")
+echo "YUDI_FKI_PREPARED $tree"
