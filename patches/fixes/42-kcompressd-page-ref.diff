@@ -1,0 +1,36 @@
+diff --git a/mm/page_io.c b/mm/page_io.c
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -202,6 +202,11 @@
+ 	    !data_race(page_swap_info(page)->flags & SWP_SYNCHRONOUS_IO))
+ 		return false;
+ 
++	/*
++	 * The producer can drop its isolation reference before the worker
++	 * has finished accounting a synchronous write that unlocks the page.
++	 */
++	get_page(page);
+ 	/* Multiple kswapd producers share a single consumer per node. */
+ 	spin_lock(&kc->producer_lock);
+ 	if (kc->accepting && kfifo_avail(&kc->kcompress_fifo) >= sizeof(page))
+@@ -209,6 +214,8 @@
+ 	spin_unlock(&kc->producer_lock);
+ 	if (queued)
+ 		wake_up_interruptible(&kc->kcompressd_wait);
++	else
++		put_page(page);
+ 	return queued;
+ }
+ 
+@@ -296,8 +303,10 @@
+ 			kc->accepting = false;
+ 			spin_unlock(&kc->producer_lock);
+ 		}
+-		while (kfifo_out(&kc->kcompress_fifo, &page, sizeof(page)) == sizeof(page))
++		while (kfifo_out(&kc->kcompress_fifo, &page, sizeof(page)) == sizeof(page)) {
+ 			__swap_writepage(page, &wbc, end_swap_bio_write);
++			put_page(page);
++		}
+ 		if (stopping)
+ 			break;
+ 	}

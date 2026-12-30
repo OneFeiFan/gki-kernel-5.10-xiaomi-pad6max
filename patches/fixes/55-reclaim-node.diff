@@ -1,0 +1,12 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1836,7 +1836,7 @@
+ 
+ 	seq_printf(m, "enabled %u\nprovider_allowed %u\n",
+ 		   READ_ONCE(async_reclaim), file_reclaim_enabled());
+-	for_each_possible_node(nid) {
++	for_each_node(nid) {
+ 		struct file_reclaim_queue *q = &file_queues[nid];
+ 		unsigned long pending, busy, peak;
+ 		u64 handled, reclaimed, rejected;

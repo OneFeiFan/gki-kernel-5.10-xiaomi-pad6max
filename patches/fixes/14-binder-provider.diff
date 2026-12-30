@@ -1,0 +1,63 @@
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index cbe069aa74e540de84235d13f42d6968d5221a12..12b244804cbbc93813183cde6648e030c8d13414 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -793,6 +793,23 @@ static bool yudi_sched = true;
+ module_param_named(yudi_sched, yudi_sched, bool, 0644);
+ MODULE_PARM_DESC(yudi_sched, "Enable scoped scheduling hints on synchronous calls");
+ 
++/*
++ * Legacy moon_binder registers all three hooks. The priority hook alone
++ * is also used by WALT. Leave binderinfo and observers independent.
++ * Hook presence is a conservative proxy, not a module identity check.
++ */
++static bool yudi_vendor_policy(void)
++{
++	return trace_android_vh_binder_proc_transaction_finish_enabled() &&
++	       trace_android_vh_binder_set_priority_enabled() &&
++	       trace_android_vh_binder_trans_enabled();
++}
++
++static bool yudi_sched_active(void)
++{
++	return READ_ONCE(yudi_sched) && !yudi_vendor_policy();
++}
++
+ static atomic64_t yudi_chain_hits = ATOMIC64_INIT(0);
+ static atomic64_t yudi_name_hits = ATOMIC64_INIT(0);
+ static atomic64_t yudi_surface_hits = ATOMIC64_INIT(0);
+@@ -940,7 +957,7 @@ static bool yudi_should_boost(const struct yudi_binder_txn *ext)
+ {
+ 	bool ui = ext->tag & YUDI_UI_MASK;
+ 
+-	if (!READ_ONCE(yudi_sched) || !(ui || ext->named || ext->surface))
++	if (!yudi_sched_active() || !(ui || ext->named || ext->surface))
+ 		return false;
+ 	if (ui)
+ 		atomic64_inc(&yudi_chain_hits);
+@@ -991,7 +1008,7 @@ static void yudi_delivered(struct binder_thread *thread)
+ 	t = thread->transaction_stack;
+ 	if (t && t->to_thread == thread && t->need_reply &&
+ 	    !(t->flags & TF_ONE_WAY) && yudi_txn(t)->inherit_rt &&
+-	    !yudi_txn(t)->boosted && READ_ONCE(yudi_sched)) {
++	    !yudi_txn(t)->boosted && yudi_sched_active()) {
+ 		atomic64_inc(&yudi_requests);
+ 		binder_set_priority(current, floor);
+ 		if (yudi_fifo_one(current)) {
+@@ -4040,7 +4057,7 @@ static void binder_transaction(struct binder_proc *proc,
+ 		binder_restore_priority(current, in_reply_to->saved_priority);
+ 		binder_free_transaction(in_reply_to);
+ 	} else if (!(t->flags & TF_ONE_WAY)) {
+-		bool classify = READ_ONCE(yudi_sched);
++		bool classify = yudi_sched_active();
+ 
+ 		BUG_ON(t->buffer->async_transaction != 0);
+ 		if (classify)
+@@ -7207,6 +7224,7 @@ static int stats_show(struct seq_file *m, void *unused)
+ 	seq_puts(m, "binder stats:\n");
+ 
+ 	print_binder_stats(m, "", &binder_stats);
++	seq_printf(m, "yudi_sched vendor_hooks %u\n", yudi_vendor_policy());
+ 	seq_printf(m, "yudi_sched %u chain %lld named %lld surface %lld\n",
+ 		   READ_ONCE(yudi_sched), atomic64_read(&yudi_chain_hits),
+ 		   atomic64_read(&yudi_name_hits), atomic64_read(&yudi_surface_hits));

@@ -1,0 +1,22 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -2121,7 +2121,7 @@
+ {
+ 	unsigned long handle;
+ 
+-#ifdef CONFIG_ZRAM_MEMORY_TRACKING
++#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_MIUI_ZRAM_MEMORY_TRACKING)
+ 	zram->table[index].ac_time = 0;
+ #endif
+ 	if (zram_test_flag(zram, index, ZRAM_IDLE)) {
+@@ -2526,7 +2526,8 @@
+ 	}
+ 
+ 	zram_slot_lock(zram, index);
+-	zram_accessed(zram, index);
++	if (ret >= 0 && zram_allocated(zram, index))
++		zram_accessed(zram, index);
+ 	zram_slot_unlock(zram, index);
+ 
+ 	if (unlikely(ret < 0)) {

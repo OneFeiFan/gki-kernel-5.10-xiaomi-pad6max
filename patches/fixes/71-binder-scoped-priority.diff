@@ -1,0 +1,149 @@
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -698,7 +698,7 @@
+ 
+ static void binder_do_set_priority(struct task_struct *task,
+ 				   struct binder_priority desired,
+-				   bool verify)
++				   bool verify, bool reset_on_fork)
+ {
+ 	int priority; /* user-space prio value */
+ 	bool has_cap_nice;
+@@ -751,8 +751,8 @@
+ 
+ 		params.sched_priority = is_rt_policy(policy) ? priority : 0;
+ 
+-		sched_setscheduler_nocheck(task,
+-					   policy | SCHED_RESET_ON_FORK,
++		sched_setscheduler_nocheck(task, policy |
++					   (reset_on_fork ? SCHED_RESET_ON_FORK : 0),
+ 					   &params);
+ 	}
+ 	if (is_fair_policy(policy))
+@@ -762,13 +762,13 @@
+ static void binder_set_priority(struct task_struct *task,
+ 				struct binder_priority desired)
+ {
+-	binder_do_set_priority(task, desired, /* verify = */ true);
++	binder_do_set_priority(task, desired, true, true);
+ }
+ 
+ static void binder_restore_priority(struct task_struct *task,
+ 				    struct binder_priority desired)
+ {
+-	binder_do_set_priority(task, desired, /* verify = */ false);
++	binder_do_set_priority(task, desired, false, true);
+ }
+ 
+ /*
+@@ -785,6 +785,8 @@
+ 	bool surface;
+ 	bool inherit_rt;
+ 	bool boosted;
++	bool reset_on_fork;
++	struct binder_priority before_boost;
+ };
+ 
+ static_assert(offsetof(struct yudi_binder_txn, txn) == 0);
+@@ -1009,6 +1011,11 @@
+ 	if (t && t->to_thread == thread && t->need_reply &&
+ 	    !(t->flags & TF_ONE_WAY) && yudi_txn(t)->inherit_rt &&
+ 	    !yudi_txn(t)->boosted && yudi_sched_active()) {
++		struct yudi_binder_txn *ext = yudi_txn(t);
++
++		ext->before_boost.sched_policy = current->policy;
++		ext->before_boost.prio = current->normal_prio;
++		ext->reset_on_fork = current->sched_reset_on_fork;
+ 		atomic64_inc(&yudi_requests);
+ 		binder_set_priority(current, floor);
+ 		if (yudi_fifo_one(current)) {
+@@ -1017,6 +1024,33 @@
+ 		}
+ 	}
+ 	binder_inner_proc_unlock(thread->proc);
++}
++
++/*
++ * Keep the UI tag, but do not pass a temporary FIFO floor through native
++ * Binder inheritance. A nested receiver must first complete its own read.
++ * Also strip the floor if the feature was switched off during this call.
++ */
++static void yudi_native_priority(struct binder_transaction *t)
++{
++	const struct yudi_binder_txn *parent;
++
++	if (!t->from_parent)
++		return;
++	parent = yudi_txn(t->from_parent);
++	if (parent->boosted && t->priority.sched_policy == SCHED_FIFO &&
++	    t->priority.prio == to_kernel_prio(SCHED_FIFO, 1))
++		t->priority = parent->before_boost;
++}
++
++static void yudi_restore_reply(struct binder_transaction *t)
++{
++	const struct yudi_binder_txn *ext = yudi_txn(t);
++
++	if (ext->boosted && yudi_fifo_one(current))
++		binder_do_set_priority(current, t->saved_priority, false, ext->reset_on_fork);
++	else
++		binder_restore_priority(current, t->saved_priority);
+ }
+ 
+ static void binder_transaction_priority(struct task_struct *task,
+@@ -4054,7 +4088,7 @@
+ 		binder_inner_proc_unlock(target_proc);
+ 		wake_up_interruptible_sync(&target_thread->wait);
+ 		trace_android_vh_binder_restore_priority(in_reply_to, current);
+-		binder_restore_priority(current, in_reply_to->saved_priority);
++		yudi_restore_reply(in_reply_to);
+ 		binder_free_transaction(in_reply_to);
+ 	} else if (!(t->flags & TF_ONE_WAY)) {
+ 		bool classify = yudi_sched_active();
+@@ -4073,6 +4107,7 @@
+ 		binder_enqueue_deferred_thread_work_ilocked(thread, tcomplete);
+ 		t->need_reply = 1;
+ 		t->from_parent = thread->transaction_stack;
++		yudi_native_priority(t);
+ 		if (classify)
+ 			yudi_link_parent(t);
+ 		thread->transaction_stack = t;
+@@ -4180,7 +4215,7 @@
+ 	BUG_ON(thread->return_error.cmd != BR_OK);
+ 	if (in_reply_to) {
+ 		trace_android_vh_binder_restore_priority(in_reply_to, current);
+-		binder_restore_priority(current, in_reply_to->saved_priority);
++		yudi_restore_reply(in_reply_to);
+ 		thread->return_error.cmd = BR_TRANSACTION_COMPLETE;
+ 		binder_enqueue_thread_work(thread, &thread->return_error.work);
+ 		binder_send_failed_reply(in_reply_to, return_error);
+@@ -5631,6 +5666,7 @@
+ 	int active_transactions = 0;
+ 	struct binder_transaction *last_t = NULL;
+ 	struct binder_priority unwind = {};
++	bool reset_on_fork = true;
+ 	bool restore = false;
+ 
+ 	binder_inner_proc_lock(thread->proc);
+@@ -5668,8 +5704,10 @@
+ 
+ 		if (t->to_thread == thread) {
+ 			/* BINDER_THREAD_EXIT can abandon a nested reply stack. */
+-			if (yudi_txn(t)->boosted)
++			if (yudi_txn(t)->boosted) {
+ 				restore = true;
++				reset_on_fork = yudi_txn(t)->reset_on_fork;
++			}
+ 			if (restore)
+ 				unwind = t->saved_priority;
+ 			thread->proc->outstanding_txns--;
+@@ -5710,7 +5748,7 @@
+ 	 */
+ 	if (restore && !(READ_ONCE(thread->task->flags) & PF_EXITING) &&
+ 	    yudi_fifo_one(thread->task))
+-		binder_restore_priority(thread->task, unwind);
++		binder_do_set_priority(thread->task, unwind, false, reset_on_fork);
+ 
+ 	/*
+ 	 * This is needed to avoid races between wake_up_pollfree() above and

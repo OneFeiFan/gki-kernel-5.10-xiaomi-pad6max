@@ -1,0 +1,92 @@
+diff --git a/block/adios.c b/block/adios.c
+index 8cc49975b..f639d6131 100644
+--- a/block/adios.c
++++ b/block/adios.c
+@@ -904,11 +904,11 @@ static void insert_to_prio_queue(struct adios_data *ad,
+ 		struct request *rq, bool pq_idx) {
+ 	struct adios_rq_data *rd = get_rq_data(rq);
+ 
+-	/* We're sure that rd->managed == true */
+ 	union adios_in_flight_rqs ifr = {
+ 		.count          = 1,
+ 		.total_pred_lat = rd->pred_lat,
+ 	};
++	rd->managed = true;
+ 	atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
+ 
+ 	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
+@@ -928,7 +928,6 @@ static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
+ 	u8 optype = adios_optype(rq);
+ 	bool rq_is_flush;
+ 
+-	rd->managed = true;
+ 	rd->block_size = blk_rq_bytes(rq);
+ 	rd->pred_lat =
+ 		latency_model_predict(&ad->latency_model[optype], rd->block_size);
+@@ -971,7 +970,6 @@ static void insert_request_pre_stability(struct blk_mq_hw_ctx *hctx,
+ 	u8 pq_idx = at_head ? 0 : 1;
+ 	bool stable = false;
+ 
+-	rd->managed = true;
+ 	rd->block_size = blk_rq_bytes(rq);
+ 	rd->pred_lat =
+ 		latency_model_predict(&ad->latency_model[optype], rd->block_size);
+@@ -1156,6 +1154,7 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
+ 		ad->bq_state[page] |= 1U << dest_idx;
+ 		ad->batch_count[page][optype]++;
+ 		optype_count[optype]++;
++		rd->managed = true;
+ 		added_lat += rd->pred_lat;
+ 		count++;
+ 	}} while (!stop);
+@@ -1393,6 +1392,26 @@ static void update_timer_callback(struct timer_list *t) {
+ 		latency_model_update(ad, &ad->latency_model[optype]);
+ }
+ 
++/* A request may return to the scheduler before its final completion. */
++static u64 adios_unaccount(struct adios_data *ad, struct adios_rq_data *rd)
++{
++	union adios_in_flight_rqs charge;
++
++	if (!rd || !rd->managed)
++		return 0;
++	rd->managed = false;
++	charge.count = 1;
++	charge.total_pred_lat = rd->pred_lat;
++	return atomic64_sub_return(charge.scalar, &ad->in_flight_rqs.atomic);
++}
++
++static void adios_requeue_request(struct request *rq)
++{
++	/* DONTPREP goes straight back to hctx dispatch, without reinsertion. */
++	if (!(rq->rq_flags & RQF_DONTPREP))
++		adios_unaccount(rq->q->elevator->elevator_data, get_rq_data(rq));
++}
++
+ // Handle the completion of a request
+ static void adios_completed_request(struct request *rq, u64 now) {
+ 	struct adios_data *ad = rq->q->elevator->elevator_data;
+@@ -1403,14 +1422,7 @@ static void adios_completed_request(struct request *rq, u64 now) {
+ 	if (op_is_flush(rq->cmd_flags) || !rd)
+ 		return;
+ 
+-	if (rd->managed) {
+-		union adios_in_flight_rqs ifr_to_sub = {
+-			.count          = 1,
+-			.total_pred_lat = rd->pred_lat,
+-		};
+-		ifr.scalar = atomic64_sub_return(
+-			ifr_to_sub.scalar, &ad->in_flight_rqs.atomic);
+-	}
++	ifr.scalar = adios_unaccount(ad, rd);
+ 	u8 optype = adios_optype(rq);
+ 
+ 	unsigned long flags;
+@@ -2033,6 +2045,7 @@ static struct elevator_type mq_adios = {
+ 		.insert_requests	= adios_insert_requests,
+ 		.prepare_request	= adios_prepare_request,
+ 		.dispatch_request	= adios_dispatch_request,
++		.requeue_request	= adios_requeue_request,
+ 		.completed_request	= adios_completed_request,
+ 		.finish_request		= adios_finish_request,
+ 		.has_work			= adios_has_work,

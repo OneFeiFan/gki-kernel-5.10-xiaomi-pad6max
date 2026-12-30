@@ -1,0 +1,11 @@
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -463,6 +463,7 @@
+ config UID_SYS_STATS
+ 	bool "Per-UID statistics"
+ 	depends on PROFILING && TASK_XACCT && TASK_IO_ACCOUNTING
++	select RT_MUTEXES
+ 	help
+ 	  Per UID based cpu time statistics exported to /proc/uid_cputime
+ 	  Per UID based io statistics exported to /proc/uid_io

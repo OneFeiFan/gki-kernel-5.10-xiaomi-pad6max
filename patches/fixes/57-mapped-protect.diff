@@ -1,0 +1,108 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1043,6 +1043,28 @@
+ module_param_named(look_protect, look_protect, bool, 0600);
+ MODULE_PARM_DESC(look_protect, "Promote confirmed young neighbors in one inactive batch");
+ 
++#define YUDI_MAPPED_MIN	20
++
++static bool mapped_protect;
++module_param_named(mapped_protect, mapped_protect, bool, 0600);
++MODULE_PARM_DESC(mapped_protect, "Bounded protection of recently referenced shared pages");
++
++static atomic_long_t mapped_candidates = ATOMIC_LONG_INIT(0);
++static atomic_long_t mapped_kept = ATOMIC_LONG_INIT(0);
++static atomic_long_t mapped_promoted = ATOMIC_LONG_INIT(0);
++
++static bool yudi_mapped_vendor_hooks(void)
++{
++	return trace_android_vh_page_referenced_check_bypass_enabled() ||
++	       trace_android_vh_update_page_mapcount_enabled() ||
++	       trace_android_vh_add_page_to_lrulist_enabled() ||
++	       trace_android_vh_del_page_from_lrulist_enabled() ||
++	       trace_android_vh_page_should_be_protected_enabled() ||
++	       trace_android_vh_mark_page_accessed_enabled() ||
++	       trace_android_vh_do_traversal_lruvec_enabled() ||
++	       trace_android_vh_show_mapcount_pages_enabled();
++}
++
+ static atomic_long_t look_scanned = ATOMIC_LONG_INIT(0);
+ static atomic_long_t look_matched = ATOMIC_LONG_INIT(0);
+ static atomic_long_t look_promoted = ATOMIC_LONG_INIT(0);
+@@ -1051,6 +1073,7 @@
+ 	struct yudi_look_window window;
+ 	unsigned int budget;
+ 	bool look;
++	bool mapped;
+ };
+ 
+ /* No extra protection for direct, memcg, retry or emergency scans. */
+@@ -1059,8 +1082,9 @@
+ 					unsigned long taken, bool floors)
+ {
+ 	bool look = file && READ_ONCE(look_protect);
+-
+-	if (!look)
++	bool mapped = READ_ONCE(mapped_protect);
++
++	if (!look && !mapped)
+ 		return NULL;
+ 	if (floors || taken < YUDI_PROTECT_INTERVAL || !current_is_kswapd() ||
+ 	    cgroup_reclaim(sc) || sc->hibernation_mode ||
+@@ -1070,7 +1094,8 @@
+ 		return NULL;
+ 
+ 	scan->look = look && !yudi_look_vendor_hooks();
+-	if (!scan->look)
++	scan->mapped = mapped && !yudi_mapped_vendor_hooks();
++	if (!scan->look && !scan->mapped)
+ 		return NULL;
+ 	if (si_mem_available() <= (long)(totalram_pages() / 10))
+ 		return NULL;
+@@ -1098,6 +1123,11 @@
+ 
+ static int __maybe_unused yudi_policy_show(struct seq_file *m, void *unused)
+ {
++	seq_printf(m, "mapped_enabled %u\nmapped_vendor %u\n",
++		   READ_ONCE(mapped_protect), yudi_mapped_vendor_hooks());
++	seq_printf(m, "mapped_candidates %ld\nmapped_kept %ld\nmapped_promoted %ld\n",
++		   atomic_long_read(&mapped_candidates), atomic_long_read(&mapped_kept),
++		   atomic_long_read(&mapped_promoted));
+ 	seq_printf(m, "look_enabled %u\nlook_vendor %u\n",
+ 		   READ_ONCE(look_protect), yudi_look_vendor_hooks());
+ 	seq_printf(m, "look_scanned %ld\nlook_matched %ld\nlook_promoted %ld\n",
+@@ -1278,6 +1308,33 @@
+ 		if (contended)
+ 			*contended = true;
+ 		return PAGEREF_KEEP;
++	}
++
++	/*
++	 * Never replace mapcount updates or skip reference aging. A shared
++	 * page needs real evidence of use. A past reference buys one pass
++	 * only, as TestClearPageReferenced() has already consumed it.
++	 * Charge only decisions that the normal scanner would not make.
++	 */
++	if (scan && scan->mapped && READ_ONCE(mapped_protect) &&
++	    (referenced_ptes || referenced_page) &&
++	    page_mapcount(page) >= YUDI_MAPPED_MIN &&
++	    ((PageAnon(page) && PageSwapBacked(page) && !PageSwapCache(page)) ||
++	     file_reclaim_candidate(page)) &&
++	    !yudi_mapped_vendor_hooks()) {
++		atomic_long_inc(&mapped_candidates);
++		if (!referenced_ptes) {
++			scan->budget--;
++			atomic_long_inc(&mapped_kept);
++			return PAGEREF_KEEP;
++		}
++		if (!referenced_page && referenced_ptes == 1 &&
++		    (!(vm_flags & VM_EXEC) || PageSwapBacked(page))) {
++			SetPageReferenced(page);
++			scan->budget--;
++			atomic_long_inc(&mapped_promoted);
++			return PAGEREF_ACTIVATE;
++		}
+ 	}
+ 
+ 	if (referenced_ptes) {

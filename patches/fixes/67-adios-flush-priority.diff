@@ -1,0 +1,42 @@
+diff --git a/block/adios.c b/block/adios.c
+--- a/block/adios.c
++++ b/block/adios.c
+@@ -692,6 +692,9 @@
+ 
+ // Helper function to retrieve adios_rq_data from a request
+ static inline struct adios_rq_data *get_rq_data(struct request *rq) {
++	/* A flush sequence can reuse this union after PREFLUSH is cleared. */
++	if (!(rq->rq_flags & RQF_ELVPRIV))
++		return NULL;
+ 	return rq->elv.priv[0];
+ }
+ 
+@@ -1318,7 +1321,8 @@
+ 
+ 	guard(spinlock_irqsave)(&ad->pq_lock);
+ 	u32 pq_state = eval_adios_state(ad, ADIOS_STATE_PQ);
+-	u8  pq_idx = pq_state >> 1;
++	/* Queue zero (at_head) wins when both priority queues have work. */
++	u8 pq_idx = !(pq_state & 1);
+ 	struct list_head *q = &ad->prio_queue[pq_idx];
+ 
+ 	if (unlikely(list_empty(q))) return NULL;
+@@ -1452,8 +1456,7 @@
+ 	struct adios_rq_data *rd = get_rq_data(rq);
+ 	union adios_in_flight_rqs ifr = { .scalar = 0 };
+ 
+-	// Flush/FUA requests carry no scheduler data.
+-	if (op_is_flush(rq->cmd_flags) || !rd)
++	if (!rd)
+ 		return;
+ 
+ 	ifr.scalar = adios_unaccount(ad, rd);
+@@ -1512,7 +1515,7 @@
+ static void adios_finish_request(struct request *rq) {
+ 	struct adios_data *ad = rq->q->elevator->elevator_data;
+ 
+-	if (rq->elv.priv[0]) {
++	if (get_rq_data(rq)) {
+ 		// Free adios_rq_data back to the memory pool
+ 		mempool_free(get_rq_data(rq), ad->rq_data_pool);
+ 		rq->elv.priv[0] = NULL;

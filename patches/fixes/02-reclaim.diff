@@ -1,0 +1,99 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2341,13 +2341,6 @@
+ 	return inactive * inactive_ratio < active;
+ }
+ 
+-static bool can_reclaim_anon_pages(struct mem_cgroup *memcg, int nid, struct scan_control *sc)
+-{
+-	if (sc->may_swap && mem_cgroup_get_nr_swap_pages(memcg) > 0)
+-		return true;
+-	return false;
+-}
+-
+ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
+ {
+ 	unsigned long node_mem_total;
+@@ -2684,42 +2677,33 @@
+ 	unsigned long nr_to_reclaim = sc->nr_to_reclaim;
+ 	bool proportional_reclaim;
+ 	struct blk_plug plug;
++	bool anon_min = sc->anon_below_min;
++	bool clean_min = sc->clean_below_min;
++	bool clean_low = sc->clean_below_low;
+ 
+ 	get_scan_count(lruvec, sc, nr);
+ 
+ 	/*
+-	 * le9uo's hard watermarks can zero every scan target when all
+-	 * evictable LRUs are below their floors. Without a fallback the
+-	 * scan makes no progress, priority drops, and the node can only
+-	 * exit through OOM. Refill only when every target is zero so the
+-	 * normal SCAN_ANON/SCAN_FILE steering is preserved.
+-	 */
+-	{
+-		bool all_zero = true;
++	 * A floor can suppress every eligible list, including the only
++	 * reclaimable file list on a swapless memcg. Retry with the normal
++	 * scanner so swap policy and memory.low/min scaling still apply.
++	 * Keep the floors relaxed through shrink_page_list(), locally to
++	 * this lruvec, not for the following memcgs.
++	 */
++	if (anon_min || clean_min || clean_low) {
++		bool empty = true;
+ 
+ 		for_each_evictable_lru(lru) {
+ 			if (nr[lru]) {
+-				all_zero = false;
++				empty = false;
+ 				break;
+ 			}
+ 		}
+-		if (all_zero) {
+-			/* Anonymous pages cannot be reclaimed without swap. */
+-			bool can_anon = sc->may_swap &&
+-				can_reclaim_anon_pages(lruvec_memcg(lruvec),
+-						       lruvec_pgdat(lruvec)->node_id,
+-						       sc);
+-
+-			for_each_evictable_lru(lru) {
+-				unsigned long size;
+-
+-				if (!is_file_lru(lru) && !can_anon)
+-					continue;
+-				size = lruvec_lru_size(lruvec, lru,
+-						       sc->reclaim_idx);
+-				if (size)
+-					nr[lru] = size / (1UL << sc->priority);
+-			}
++		if (empty) {
++			sc->anon_below_min = 0;
++			sc->clean_below_min = 0;
++			sc->clean_below_low = 0;
++			get_scan_count(lruvec, sc, nr);
+ 		}
+ 	}
+ 
+@@ -2820,6 +2804,10 @@
+ 	if (total_swap_pages && inactive_is_low(lruvec, LRU_INACTIVE_ANON))
+ 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
+ 				   sc, LRU_ACTIVE_ANON);
++
++	sc->anon_below_min = anon_min;
++	sc->clean_below_min = clean_min;
++	sc->clean_below_low = clean_low;
+ }
+ 
+ /* Use reclaim/compaction for costly allocs or under memory pressure */
+@@ -2939,10 +2927,6 @@
+ 			memcg_memory_event(memcg, MEMCG_LOW);
+ 		}
+ 
+-		if (sysctl_workingset_protection && sc->clean_below_min && 
+-			!can_reclaim_anon_pages(memcg, pgdat->node_id, sc))
+-			continue;
+-
+ 		reclaimed = sc->nr_reclaimed;
+ 		scanned = sc->nr_scanned;
+ 

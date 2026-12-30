@@ -1,0 +1,59 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -76,7 +76,6 @@
+ /* default_time_list for page life statics and the unit is seconds */
+ static  int default_time_list[] = {60, 120, 180, 300, 600};
+ #endif
+-static unsigned int  glow_compress_ratio = 75;
+ static void zram_free_page(struct zram *zram, size_t index);
+ static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
+ 				u32 index, int offset, struct bio *bio);
+@@ -428,7 +427,7 @@
+ 
+ 	down_read(&zram->init_lock);
+ 	spin_lock(&zram->wb_limit_lock);
+-	glow_compress_ratio = val;
++	WRITE_ONCE(zram->low_compress_ratio, val);
+ 	spin_unlock(&zram->wb_limit_lock);
+ 	up_read(&zram->init_lock);
+ 	ret = len;
+@@ -439,7 +438,9 @@
+ static ssize_t low_compress_ratio_show(struct device *dev,
+ 		struct device_attribute *attr, char *buf)
+ {
+-	return scnprintf(buf, PAGE_SIZE, "%u\n", glow_compress_ratio);
++	struct zram *zram = dev_to_zram(dev);
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(zram->low_compress_ratio));
+ }
+ 
+ static ssize_t writeback_limit_enable_store(struct device *dev,
+@@ -2427,7 +2428,8 @@
+ 		zram_set_handle(zram, index, handle);
+ 		zram_set_obj_size(zram, index, comp_len);
+ 
+-		if((100 * (PAGE_SIZE - comp_len)/PAGE_SIZE) < glow_compress_ratio) {
++		if (100 * (PAGE_SIZE - comp_len) / PAGE_SIZE <
++		    READ_ONCE(zram->low_compress_ratio)) {
+ 			zram_set_flag(zram, index, ZRAM_COMPRESS_LOW);
+ 			atomic64_inc(&zram->stats.lowratio_pages);
+ 		}
+@@ -2965,6 +2967,7 @@
+ 	device_id = ret;
+ 
+ 	init_rwsem(&zram->init_lock);
++	zram->low_compress_ratio = 75;
+ #ifdef CONFIG_ZRAM_WRITEBACK
+ 	mutex_init(&zram->writeback_lock);
+ 	spin_lock_init(&zram->wb_limit_lock);
+diff --git a/drivers/block/zram/zram_drv.h b/drivers/block/zram/zram_drv.h
+--- a/drivers/block/zram/zram_drv.h
++++ b/drivers/block/zram/zram_drv.h
+@@ -193,5 +193,6 @@
+ 	ktime_t last_time;
+ 	atomic64_t avg_size;
+ #endif
++	unsigned int low_compress_ratio;
+ };
+ #endif

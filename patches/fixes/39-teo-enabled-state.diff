@@ -1,0 +1,25 @@
+diff --git a/drivers/cpuidle/governors/teo.c b/drivers/cpuidle/governors/teo.c
+--- a/drivers/cpuidle/governors/teo.c
++++ b/drivers/cpuidle/governors/teo.c
+@@ -325,8 +325,11 @@
+ 		if (dev->states_usage[i].disable)
+ 			continue;
+ 
+-		if (idx < 0)
+-			idx0 = i; /* first enabled state */
++		if (idx < 0) {
++			/* Use the first enabled state if none meets the latency limit. */
++			idx0 = i;
++			constraint_idx = i;
++		}
+ 
+ 		idx = i;
+ 
+@@ -529,6 +532,7 @@
+ 	struct teo_cpu *cpu_data = per_cpu_ptr(&teo_cpus, dev->cpu);
+ 
+ 	memset(cpu_data, 0, sizeof(*cpu_data));
++	dev->last_state_idx = -1;
+ 
+ 	return 0;
+ }

@@ -1,0 +1,452 @@
+diff --git a/mm/internal.h b/mm/internal.h
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -586,6 +586,27 @@
+         unsigned long, unsigned long,
+         unsigned long, unsigned long);
+ 
++/* Only compare PFNs of pages already isolated in this batch. */
++#define YUDI_LOOK_RADIUS	7
++
++struct yudi_look_window {
++	unsigned long pfns[2 * YUDI_LOOK_RADIUS];
++	unsigned int nr;
++	unsigned int age;
++	unsigned int scans;
++};
++
++#if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS) && defined(CONFIG_MMU)
++bool yudi_look_vendor_hooks(void);
++int yudi_page_referenced(struct page *page, unsigned long *vm_flags,
++			 struct yudi_look_window *window);
++#else
++static inline bool yudi_look_vendor_hooks(void)
++{
++	return true;
++}
++#endif
++
+ /* Private reclaim path. Only a contended rmap walk is retryable. */
+ bool try_to_unmap_file_nowait(struct page *page, bool *contended);
+ 
+diff --git a/mm/rmap.c b/mm/rmap.c
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -780,7 +780,6 @@
+ }
+ 
+ #if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS)
+-#define YUDI_LOOK_RADIUS	7
+ #define YUDI_LOOK_INTERVAL_MS	100
+ 
+ struct yudi_look_counts {
+@@ -804,7 +803,7 @@
+ };
+ static DEFINE_STATIC_KEY_FALSE(yudi_look_key);
+ 
+-static bool yudi_look_vendor_hooks(void)
++bool yudi_look_vendor_hooks(void)
+ {
+ 	return trace_android_vh_look_around_enabled() ||
+ 	       trace_android_vh_check_page_look_around_ref_enabled() ||
+@@ -816,6 +815,49 @@
+ {
+ 	return pte_present(pte) && pte_valid_user(pte) &&
+ 	       !pte_special(pte) && !pte_devmap(pte) && !pte_cont(pte);
++}
++
++/*
++ * The center just passed the normal young-bit test. Only read neighbors
++ * under its existing PTL. Never turn a PTE into a page pointer, modify
++ * another mapping, or borrow bits from page->flags. Hints die with this
++ * isolated list and never replace the target's own rmap walk.
++ */
++static void yudi_look_fill(const struct page_vma_mapped_walk *walk,
++			   struct yudi_look_window *window)
++{
++	struct vm_area_struct *vma = walk->vma;
++	unsigned long addr = walk->address, start, end, index;
++	int left, right, i;
++
++	if (window->nr || !walk->pmd || !walk->ptl || walk->flags ||
++	    yudi_look_vendor_hooks() || !vma->vm_file ||
++	    (READ_ONCE(vma->vm_flags) & (VM_SPECIAL | VM_HUGETLB | VM_LOCKED |
++					VM_SEQ_READ | VM_RAND_READ)))
++		return;
++	lockdep_assert_held(walk->ptl);
++	start = READ_ONCE(vma->vm_start);
++	end = READ_ONCE(vma->vm_end);
++	if (addr < start || addr >= end || !PAGE_ALIGNED(addr) ||
++	    !yudi_look_valid(ptep_get(walk->pte)))
++		return;
++
++	index = pte_index(addr);
++	left = min_t(unsigned long, YUDI_LOOK_RADIUS,
++		     min(index, (addr - start) >> PAGE_SHIFT));
++	right = min_t(unsigned long, YUDI_LOOK_RADIUS,
++		      min(PTRS_PER_PTE - 1 - index, (end - 1 - addr) >> PAGE_SHIFT));
++	window->scans++;
++	window->age = 0;
++	for (i = -left; i <= right; i++) {
++		pte_t pte;
++
++		if (!i)
++			continue;
++		pte = ptep_get(walk->pte + i);
++		if (yudi_look_valid(pte) && pte_young(pte))
++			window->pfns[window->nr++] = pte_pfn(pte);
++	}
+ }
+ 
+ /*
+@@ -975,6 +1017,7 @@
+ #endif
+ 
+ struct page_referenced_arg {
++	struct yudi_look_window *window;
+ 	int mapcount;
+ 	int referenced;
+ 	unsigned long vm_flags;
+@@ -1016,8 +1059,15 @@
+ 				 * already gone, the unmap path will have set
+ 				 * PG_referenced or activated the page.
+ 				 */
+-				if (likely(!(vma->vm_flags & VM_SEQ_READ)))
++				if (likely(!(vma->vm_flags & VM_SEQ_READ))) {
+ 					referenced++;
++#if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS)
++					if (pra->window) {
++						yudi_look_fill(&pvmw, pra->window);
++						pra->window = NULL;
++					}
++#endif
++				}
+ 			}
+ 		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
+ 			if (pmdp_clear_flush_young_notify(vma, address,
+@@ -1059,27 +1109,15 @@
+ 	return false;
+ }
+ 
+-/**
+- * page_referenced - test if the page was referenced
+- * @page: the page to test
+- * @is_locked: caller holds lock on the page
+- * @memcg: target memory cgroup
+- * @vm_flags: collect encountered vma->vm_flags who actually referenced the page
+- *
+- * Quick test_and_clear_referenced for all mappings of a page,
+- *
+- * Return: The number of mappings which referenced the page. Return -1 if
+- * the function bailed out due to rmap lock contention.
+- */
+-int page_referenced(struct page *page,
+-		    int is_locked,
+-		    struct mem_cgroup *memcg,
+-		    unsigned long *vm_flags)
++static int page_referenced_walk(struct page *page, int is_locked,
++				struct mem_cgroup *memcg, unsigned long *vm_flags,
++				struct yudi_look_window *window)
+ {
+ 	int we_locked = 0;
+ 	struct page_referenced_arg pra = {
+ 		.mapcount = total_mapcount(page),
+ 		.memcg = memcg,
++		.window = window,
+ 	};
+ 	struct rmap_walk_control rwc = {
+ 		.rmap_one = page_referenced_one,
+@@ -1117,6 +1155,33 @@
+ 		unlock_page(page);
+ 
+ 	return rwc.contended ? -1 : pra.referenced;
++}
++#if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS)
++int yudi_page_referenced(struct page *page, unsigned long *vm_flags,
++			 struct yudi_look_window *window)
++{
++	return page_referenced_walk(page, 1, NULL, vm_flags, window);
++}
++#endif
++
++/**
++ * page_referenced - test if the page was referenced
++ * @page: the page to test
++ * @is_locked: caller holds lock on the page
++ * @memcg: target memory cgroup
++ * @vm_flags: collect encountered vma->vm_flags who actually referenced the page
++ *
++ * Quick test_and_clear_referenced for all mappings of a page,
++ *
++ * Return: The number of mappings which referenced the page. Return -1 if
++ * the function bailed out due to rmap lock contention.
++ */
++int page_referenced(struct page *page,
++		    int is_locked,
++		    struct mem_cgroup *memcg,
++		    unsigned long *vm_flags)
++{
++	return page_referenced_walk(page, is_locked, memcg, vm_flags, NULL);
+ }
+ EXPORT_SYMBOL_GPL(page_referenced);
+ 
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1037,6 +1037,75 @@
+ 	put_page(page);		/* drop ref from isolate */
+ }
+ 
++#define YUDI_PROTECT_INTERVAL	20U
++
++static bool look_protect;
++module_param_named(look_protect, look_protect, bool, 0600);
++MODULE_PARM_DESC(look_protect, "Promote confirmed young neighbors in one inactive batch");
++
++static atomic_long_t look_scanned = ATOMIC_LONG_INIT(0);
++static atomic_long_t look_matched = ATOMIC_LONG_INIT(0);
++static atomic_long_t look_promoted = ATOMIC_LONG_INIT(0);
++
++struct yudi_scan {
++	struct yudi_look_window window;
++	unsigned int budget;
++	bool look;
++};
++
++/* No extra protection for direct, memcg, retry or emergency scans. */
++static struct yudi_scan *yudi_scan_begin(struct yudi_scan *scan,
++					struct scan_control *sc, bool file,
++					unsigned long taken, bool floors)
++{
++	bool look = file && READ_ONCE(look_protect);
++
++	if (!look)
++		return NULL;
++	if (floors || taken < YUDI_PROTECT_INTERVAL || !current_is_kswapd() ||
++	    cgroup_reclaim(sc) || sc->hibernation_mode ||
++	    !sc->may_unmap || sc->priority < DEF_PRIORITY - 2 ||
++	    sc->memcg_low_reclaim || sc->force_deactivate ||
++	    (sc->gfp_mask & GFP_KERNEL) != GFP_KERNEL)
++		return NULL;
++
++	scan->look = look && !yudi_look_vendor_hooks();
++	if (!scan->look)
++		return NULL;
++	if (si_mem_available() <= (long)(totalram_pages() / 10))
++		return NULL;
++	scan->budget = taken / YUDI_PROTECT_INTERVAL;
++	scan->window.nr = 0;
++	scan->window.age = 0;
++	scan->window.scans = 0;
++	return scan;
++}
++
++static bool __maybe_unused yudi_look_take(struct yudi_look_window *window, unsigned long pfn)
++{
++	unsigned int i;
++
++	if (++window->age > 2 * YUDI_LOOK_RADIUS)
++		window->nr = 0;
++	for (i = 0; i < window->nr; i++) {
++		if (window->pfns[i] == pfn) {
++			window->pfns[i] = window->pfns[--window->nr];
++			return true;
++		}
++	}
++	return false;
++}
++
++static int __maybe_unused yudi_policy_show(struct seq_file *m, void *unused)
++{
++	seq_printf(m, "look_enabled %u\nlook_vendor %u\n",
++		   READ_ONCE(look_protect), yudi_look_vendor_hooks());
++	seq_printf(m, "look_scanned %ld\nlook_matched %ld\nlook_promoted %ld\n",
++		   atomic_long_read(&look_scanned), atomic_long_read(&look_matched),
++		   atomic_long_read(&look_promoted));
++	return 0;
++}
++
+ /*
+  * Only shrink_inactive_list transfers isolated file pages. No state lives
+  * in page->flags, vendor slots or the public rmap interfaces. Each worker
+@@ -1158,8 +1227,10 @@
+ 
+ static enum page_references page_check_references(struct page *page,
+ 						  struct scan_control *sc,
+-						  bool *contended)
+-{
++						  bool *contended,
++						  struct yudi_scan *scan)
++{
++	bool neighbor = false;
+ 	int referenced_ptes, referenced_page;
+ 	unsigned long vm_flags;
+ 	bool should_protect = false;
+@@ -1174,8 +1245,21 @@
+ 	trace_android_vh_check_page_look_around_ref(page, &ret);
+ 	if (ret)
+ 		return ret;
+-	referenced_ptes = page_referenced(page, 1, sc->target_mem_cgroup,
+-					  &vm_flags);
++#if defined(CONFIG_ARM64_4K_PAGES) && defined(CONFIG_SYSFS) && defined(CONFIG_MMU)
++	if (scan && scan->look && READ_ONCE(look_protect) &&
++	    !yudi_look_vendor_hooks() &&
++	    file_reclaim_candidate(page)) {
++		struct yudi_look_window *window = &scan->window;
++
++		neighbor = yudi_look_take(window, page_to_pfn(page));
++		if (neighbor)
++			atomic_long_inc(&look_matched);
++		referenced_ptes = yudi_page_referenced(page, &vm_flags,
++						       window->nr ? NULL : window);
++	} else
++#endif
++		referenced_ptes = page_referenced(page, 1, sc->target_mem_cgroup,
++						  &vm_flags);
+ 	/* Preserve the previous reference for a complete walk on retry. */
+ 	referenced_page = contended && referenced_ptes == -1 ? 0 :
+ 			  TestClearPageReferenced(page);
+@@ -1222,6 +1306,14 @@
+ 		if ((vm_flags & VM_EXEC) && !PageSwapBacked(page))
+ 			return PAGEREF_ACTIVATE;
+ 
++		if (neighbor && !(vm_flags & (VM_SPECIAL | VM_HUGETLB |
++					      VM_SEQ_READ | VM_RAND_READ)) &&
++		    READ_ONCE(look_protect) && !yudi_look_vendor_hooks()) {
++			scan->budget--;
++			atomic_long_inc(&look_promoted);
++			return PAGEREF_ACTIVATE;
++		}
++
+ 		return PAGEREF_KEEP;
+ 	}
+ 
+@@ -1270,7 +1362,8 @@
+ 				     struct scan_control *sc,
+ 				     struct reclaim_stat *stat,
+ 				     bool ignore_references,
+-				     struct file_reclaim_ctx *retry)
++				     struct file_reclaim_ctx *retry,
++				     struct yudi_scan *scan)
+ {
+ 	LIST_HEAD(ret_pages);
+ 	LIST_HEAD(free_pages);
+@@ -1426,9 +1519,15 @@
+ 			}
+ 		}
+ 
+-		if (!ignore_references)
++		if (!ignore_references) {
++			bool eligible = scan && scan->budget && !PageCompound(page) &&
++					!PageKsm(page) && page_mapped(page) &&
++					!dirty && !writeback;
++
+ 			references = page_check_references(page, sc,
+-						can_retry ? &defer : NULL);
++						can_retry ? &defer : NULL,
++						eligible ? scan : NULL);
++		}
+ 
+ 		switch (references) {
+ 		case PAGEREF_ACTIVATE:
+@@ -1772,7 +1871,7 @@
+ 		noreclaim = memalloc_noreclaim_save();
+ 		set_task_reclaim_state(current, &sc.reclaim_state);
+ 		reclaimed = shrink_page_list(&pages, q->pgdat, &sc, &stat,
+-					     false, &retry);
++					     false, &retry, NULL);
+ 		set_task_reclaim_state(current, NULL);
+ 		memalloc_noreclaim_restore(noreclaim);
+ 		fs_reclaim_release(sc.gfp_mask);
+@@ -1882,7 +1981,7 @@
+ 	}
+ 
+ 	nr_reclaimed = shrink_page_list(&clean_pages, zone->zone_pgdat, &sc,
+-					&stat, true, NULL);
++					&stat, true, NULL, NULL);
+ 	list_splice(&clean_pages, page_list);
+ 	mod_node_page_state(zone->zone_pgdat, NR_ISOLATED_FILE,
+ 			    -(long)nr_reclaimed);
+@@ -2284,8 +2383,9 @@
+  */
+ static noinline_for_stack unsigned long
+ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
+-		     struct scan_control *sc, enum lru_list lru)
+-{
++		     struct scan_control *sc, enum lru_list lru, bool floors)
++{
++	struct yudi_scan batch, *scan;
+ 	LIST_HEAD(page_list);
+ 	unsigned long nr_scanned;
+ 	unsigned int nr_reclaimed = 0;
+@@ -2333,7 +2433,11 @@
+ 	if (file_reclaim_allowed(sc, file) &&
+ 	    READ_ONCE(file_queues[pgdat->node_id].wq))
+ 		ctx = &retry;
+-	nr_reclaimed = shrink_page_list(&page_list, pgdat, sc, &stat, false, ctx);
++	scan = yudi_scan_begin(&batch, sc, file, nr_taken, floors);
++	nr_reclaimed = shrink_page_list(&page_list, pgdat, sc, &stat, false,
++					ctx, scan);
++	if (scan && scan->window.scans)
++		atomic_long_add(scan->window.scans, &look_scanned);
+ 	trace_android_vh_handle_failed_page_trylock(&page_list);
+ 
+ 	spin_lock_irq(&pgdat->lru_lock);
+@@ -2525,7 +2629,7 @@
+ 
+ 		nr_reclaimed += shrink_page_list(&node_page_list,
+ 						NODE_DATA(nid),
+-						&sc, &dummy_stat, false, NULL);
++						&sc, &dummy_stat, false, NULL, NULL);
+ 		while (!list_empty(&node_page_list)) {
+ 			page = lru_to_page(&node_page_list);
+ 			list_del(&page->lru);
+@@ -2538,7 +2642,7 @@
+ 	if (!list_empty(&node_page_list)) {
+ 		nr_reclaimed += shrink_page_list(&node_page_list,
+ 						NODE_DATA(nid),
+-						&sc, &dummy_stat, false, NULL);
++						&sc, &dummy_stat, false, NULL, NULL);
+ 		while (!list_empty(&node_page_list)) {
+ 			page = lru_to_page(&node_page_list);
+ 			list_del(&page->lru);
+@@ -2551,7 +2655,8 @@
+ EXPORT_SYMBOL_GPL(reclaim_pages);
+ 
+ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
+-				 struct lruvec *lruvec, struct scan_control *sc)
++				 struct lruvec *lruvec, struct scan_control *sc,
++				 bool floors)
+ {
+ 	if (is_active_lru(lru)) {
+ 		if (sc->may_deactivate & (1 << is_file_lru(lru)))
+@@ -2561,7 +2666,7 @@
+ 		return 0;
+ 	}
+ 
+-	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru);
++	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru, floors);
+ }
+ 
+ /*
+@@ -2991,8 +3096,8 @@
+ 				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
+ 				nr[lru] -= nr_to_scan;
+ 
+-				nr_reclaimed += shrink_list(lru, nr_to_scan,
+-							    lruvec, sc);
++				nr_reclaimed += shrink_list(lru, nr_to_scan, lruvec, sc,
++							    anon_min || clean_min || clean_low);
+ 			}
+ 		}
+ 
+@@ -4702,6 +4807,9 @@
+ 	if (IS_ENABLED(CONFIG_MMU) && IS_ENABLED(CONFIG_PROC_FS) &&
+ 	    !proc_create_single("yudi_async_reclaim", 0444, NULL, file_reclaim_show))
+ 		pr_warn("Could not create /proc/yudi_async_reclaim\n");
++	if (IS_ENABLED(CONFIG_MMU) && IS_ENABLED(CONFIG_PROC_FS) &&
++	    !proc_create_single("yudi_page_policy", 0444, NULL, yudi_policy_show))
++		pr_warn("Could not create /proc/yudi_page_policy\n");
+ 	return 0;
+ }
+ 

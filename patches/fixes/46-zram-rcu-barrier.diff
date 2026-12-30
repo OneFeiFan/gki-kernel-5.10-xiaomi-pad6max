@@ -1,0 +1,14 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -3062,6 +3062,10 @@
+ 	idr_destroy(&zram_index_idr);
+ 	unregister_blkdev(zram_major, "zram");
+ 	cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
++#if defined(CONFIG_MIUI_ZRAM_MEMORY_TRACKING) && defined(MODULE)
++	/* No device can enqueue another clean_pages_life callback. */
++	rcu_barrier();
++#endif
+ }
+ 
+ #if defined(CONFIG_ZRAM_WRITEBACK)
