@@ -1,0 +1,58 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -895,6 +895,9 @@
+ 
+ 	for (i = 0; i < nr_write; i++) {
+ 		u32 index = batch[i].index;
++#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_MIUI_ZRAM_MEMORY_TRACKING)
++		ktime_t last_access;
++#endif
+ 
+ 		if (!err)
+ 			atomic64_inc(&zram->stats.bd_writes);
+@@ -915,7 +918,14 @@
+ 			free_block_bdev(zram, start_blkidx + i);
+ 			continue;
+ 		}
++		/* Moving the same page to the backing device is not a new lifetime. */
++#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_MIUI_ZRAM_MEMORY_TRACKING)
++		last_access = zram->table[index].ac_time;
++#endif
+ 		zram_free_page(zram, index);
++#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_MIUI_ZRAM_MEMORY_TRACKING)
++		zram->table[index].ac_time = last_access;
++#endif
+ 		zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+ 		zram_set_flag(zram, index, ZRAM_WB);
+ #ifdef CONFIG_MI_MEMORY_FREEZE
+@@ -2573,7 +2583,7 @@
+ 			if (zram_bvec_rw(zram, &bv, index, offset,
+ 					 bio_op(bio), bio) < 0) {
+ 				bio->bi_status = BLK_STS_IOERR;
+-				break;
++				goto out;
+ 			}
+ 
+ 			bv.bv_offset += bv.bv_len;
+@@ -2582,6 +2592,7 @@
+ 			update_position(&index, &offset, &bv);
+ 		} while (unwritten);
+ 	}
++out:
+ 	bio_end_io_acct(bio, start_time);
+ 	bio_endio(bio);
+ }
+@@ -2796,11 +2807,11 @@
+ 	sync_blockdev(bdev);
+ 	zram_reset_device(zram);
+ 	revalidate_disk_size(zram->disk, true);
+-	bdput(bdev);
+ 
+ 	mutex_lock(&bdev->bd_mutex);
+ 	zram->claim = false;
+ 	mutex_unlock(&bdev->bd_mutex);
++	bdput(bdev);
+ 
+ 	return len;
+ }

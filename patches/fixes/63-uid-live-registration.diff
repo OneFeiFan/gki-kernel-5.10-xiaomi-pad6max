@@ -1,0 +1,131 @@
+diff --git a/drivers/misc/uid_sys_stats.c b/drivers/misc/uid_sys_stats.c
+--- a/drivers/misc/uid_sys_stats.c
++++ b/drivers/misc/uid_sys_stats.c
+@@ -25,7 +25,9 @@
+ #include <linux/profile.h>
+ #include <linux/rtmutex.h>
+ #include <linux/sched/cputime.h>
++#include <linux/sched/stat.h>
+ #include <linux/seq_file.h>
++#include <linux/sort.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ 
+@@ -38,6 +40,8 @@
+  * This lets readers drop uid_lock during the task walk without losing
+  * their current entry, deletion boundary or foreground/background state.
+  */
++/* Take before bucket locks. Range removal must exclude stale snapshots. */
++static DEFINE_MUTEX(uid_discovery_lock);
+ static struct mutex proc_lock[UID_HASH_NUMS];
+ static struct rt_mutex uid_lock[UID_HASH_NUMS];
+ 
+@@ -202,6 +206,65 @@
+ static uid_t stats_uid(struct task_struct *task)
+ {
+ 	return from_kuid_munged(&init_user_ns, task_uid(task));
++}
++
++static int compare_uid(const void *a, const void *b)
++{
++	uid_t x = *(const uid_t *)a;
++	uid_t y = *(const uid_t *)b;
++
++	return (x > y) - (x < y);
++}
++
++/* A live UID need not have had an exit or an Android state notification. */
++static int discover_live_uids(void)
++{
++	struct task_struct *p, *t;
++	size_t capacity, count, i;
++	uid_t *uids;
++	int ret = 0;
++
++	mutex_lock(&uid_discovery_lock);
++	capacity = max(READ_ONCE(nr_threads), 1) * 2U + 32U;
++	uids = kvmalloc_array(capacity, sizeof(*uids), GFP_KERNEL);
++	if (!uids) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	/* Snapshot keys only. Allocation and bucket locking can sleep. */
++	count = 0;
++	rcu_read_lock();
++	for_each_process_thread(p, t) {
++		if (task_uid_accounted(t))
++			continue;
++		if (count == capacity) {
++			ret = -EAGAIN;
++			goto unlock;
++		}
++		uids[count++] = stats_uid(t);
++	}
++unlock:
++	rcu_read_unlock();
++	if (ret)
++		goto free;
++
++	sort(uids, count, sizeof(*uids), compare_uid, NULL);
++	for (i = 0; i < count; i++) {
++		if (i && uids[i] == uids[i - 1])
++			continue;
++		lock_uid(uids[i]);
++		if (!find_or_register_uid(uids[i]))
++			ret = -ENOMEM;
++		unlock_uid(uids[i]);
++		if (ret)
++			break;
++	}
++free:
++	kvfree(uids);
++out:
++	mutex_unlock(&uid_discovery_lock);
++	return ret;
+ }
+ 
+ struct uid_sample {
+@@ -255,6 +318,11 @@
+ {
+ 	struct uid_entry *uid_entry = NULL;
+ 	u32 bkt;
++	int ret;
++
++	ret = discover_live_uids();
++	if (ret)
++		return ret;
+ 
+ 	for_each_bkt(bkt) {
+ 		lock_proc_bucket(bkt);
+@@ -315,6 +383,7 @@
+ 	 */
+ 	all = last - first >= UID_HASH_NUMS - 1;
+ 	buckets = all ? UID_HASH_NUMS : last - first + 1;
++	mutex_lock(&uid_discovery_lock);
+ 	for (i = 0; i < buckets; i++) {
+ 		struct uid_entry *entry;
+ 		struct hlist_node *tmp;
+@@ -330,6 +399,7 @@
+ 		}
+ 		unlock_proc_bucket(bkt);
+ 	}
++	mutex_unlock(&uid_discovery_lock);
+ 
+ 	return count;
+ }
+@@ -352,9 +422,13 @@
+ 
+ static int uid_io_show(struct seq_file *m, void *v)
+ {
+-
+ 	struct uid_entry *uid_entry = NULL;
+ 	u32 bkt;
++	int ret;
++
++	ret = discover_live_uids();
++	if (ret)
++		return ret;
+ 
+ 	for_each_bkt(bkt) {
+ 		lock_proc_bucket(bkt);

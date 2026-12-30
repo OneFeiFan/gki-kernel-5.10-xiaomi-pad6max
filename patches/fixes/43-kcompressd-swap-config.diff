@@ -1,0 +1,24 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4668,6 +4668,10 @@
+ 
+ 	file_reclaim_start(pgdat);
+ 
++	/* The !SWAP stub exits immediately and cannot drain a FIFO. */
++	if (!IS_ENABLED(CONFIG_SWAP))
++		return ret;
++
+ 	/* Compression is optional. Keep the original kswapd result. */
+ 	if (kfifo_alloc(&kc->kcompress_fifo,
+ 			KCOMPRESS_FIFO_SIZE * sizeof(struct page *), GFP_KERNEL)) {
+diff --git a/include/linux/kcompressd.h b/include/linux/kcompressd.h
+--- a/include/linux/kcompressd.h
++++ b/include/linux/kcompressd.h
+@@ -24,6 +24,4 @@
+ 
+ extern struct kcompress_t kcompress_data[MAX_NUMNODES];
+ 
+-int kcompressd(void *p);
+-
+ #endif /* _LINUX_KCOMPRESSD_H */

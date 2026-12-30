@@ -1,0 +1,170 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -194,10 +194,6 @@
+ u8 sysctl_anon_min_ratio  __read_mostly = CONFIG_ANON_MIN_RATIO;
+ u8 sysctl_clean_low_ratio __read_mostly = CONFIG_CLEAN_LOW_RATIO;
+ u8 sysctl_clean_min_ratio __read_mostly = CONFIG_CLEAN_MIN_RATIO;
+-static u64 sysctl_anon_min_ratio_kb  __read_mostly = 0;
+-static u64 sysctl_clean_low_ratio_kb __read_mostly = 0;
+-static u64 sysctl_clean_min_ratio_kb __read_mostly = 0;
+-static u64 workingset_protection_prev_totalram __read_mostly = 0;
+ 
+ /*
+  * From 0 .. 200.  Higher means more swappy.
+@@ -2625,42 +2621,32 @@
+ 
+ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
+ {
+-	unsigned long node_mem_total;
++	u8 anon_min = READ_ONCE(sysctl_anon_min_ratio);
++	u8 clean_low = READ_ONCE(sysctl_clean_low_ratio);
++	u8 clean_min = READ_ONCE(sysctl_clean_min_ratio);
+ 	struct sysinfo i;
+-
+-	if (!(sysctl_workingset_protection)) {
+-		sc->anon_below_min = 0;
+-		sc->clean_below_low = 0;
+-		sc->clean_below_min = 0;
++	u64 total;
++
++	sc->anon_below_min = 0;
++	sc->clean_below_low = 0;
++	sc->clean_below_min = 0;
++	if (!READ_ONCE(sysctl_workingset_protection) ||
++	    !(anon_min || clean_low || clean_min))
+ 		return;
+-	}
+-
+-	if (likely(sysctl_anon_min_ratio  ||
+-	           sysctl_clean_low_ratio ||
+-		       sysctl_clean_min_ratio)) {
++
++	/* Keep page thresholds local to this node and scan. */
+ #ifdef CONFIG_NUMA
+-		si_meminfo_node(&i, pgdat->node_id);
+-#else //CONFIG_NUMA
+-		si_meminfo(&i);
+-#endif //CONFIG_NUMA
+-		node_mem_total = i.totalram;
+-
+-		if (unlikely(workingset_protection_prev_totalram != node_mem_total)) {
+-			sysctl_anon_min_ratio_kb  =
+-				node_mem_total * sysctl_anon_min_ratio  / 100;
+-			sysctl_clean_low_ratio_kb =
+-				node_mem_total * sysctl_clean_low_ratio / 100;
+-			sysctl_clean_min_ratio_kb =
+-				node_mem_total * sysctl_clean_min_ratio / 100;
+-			workingset_protection_prev_totalram = node_mem_total;
+-		}
+-	}
++	si_meminfo_node(&i, pgdat->node_id);
++#else
++	si_meminfo(&i);
++#endif
++	total = i.totalram;
+ 
+ 	/*
+ 	 * Check the number of anonymous pages to protect them from
+ 	 * reclaiming if their amount is below the specified.
+ 	 */
+-	if (sysctl_anon_min_ratio) {
++	if (anon_min) {
+ 		unsigned long reclaimable_anon;
+ 
+ 		reclaimable_anon =
+@@ -2668,15 +2654,14 @@
+ 			node_page_state(pgdat, NR_INACTIVE_ANON) +
+ 			node_page_state(pgdat, NR_ISOLATED_ANON);
+ 
+-		sc->anon_below_min = reclaimable_anon < sysctl_anon_min_ratio_kb;
+-	} else
+-		sc->anon_below_min = 0;
++		sc->anon_below_min = reclaimable_anon < total * anon_min / 100;
++	}
+ 
+ 	/*
+ 	 * Check the number of clean file pages to protect them from
+ 	 * reclaiming if their amount is below the specified.
+ 	 */
+-	if (sysctl_clean_low_ratio || sysctl_clean_min_ratio) {
++	if (clean_low || clean_min) {
+ 		unsigned long reclaimable_file, dirty, clean;
+ 
+ 		reclaimable_file =
+@@ -2693,11 +2678,8 @@
+ 		else
+ 			clean = 0;
+ 
+-		sc->clean_below_low = clean < sysctl_clean_low_ratio_kb;
+-		sc->clean_below_min = clean < sysctl_clean_min_ratio_kb;
+-	} else {
+-		sc->clean_below_low = 0;
+-		sc->clean_below_min = 0;
++		sc->clean_below_low = clean < total * clean_low / 100;
++		sc->clean_below_min = clean < total * clean_min / 100;
+ 	}
+ }
+ 
+@@ -2937,18 +2919,6 @@
+ 	}
+ }
+ 
+-int vm_workingset_protection_update_handler(struct ctl_table *table, int write,
+-		void *buffer, size_t *lenp, loff_t *ppos)
+-{
+-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+-	if (ret || !write)
+-		return ret;
+-
+-	workingset_protection_prev_totalram = 0;
+-
+-	return 0;
+-}
+-
+ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+ {
+ 	unsigned long nr[NR_LRU_LISTS];
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -217,9 +217,6 @@
+ extern u8 sysctl_anon_min_ratio;
+ extern u8 sysctl_clean_low_ratio;
+ extern u8 sysctl_clean_min_ratio;
+-int vm_workingset_protection_update_handler(
+-   struct ctl_table *table, int write,
+-   void *buffer, size_t *lenp, loff_t *ppos);
+ 
+ extern unsigned long sysctl_user_reserve_kbytes;
+ extern unsigned long sysctl_admin_reserve_kbytes;
+diff --git a/kernel/sysctl.c b/kernel/sysctl.c
+--- a/kernel/sysctl.c
++++ b/kernel/sysctl.c
+@@ -3246,7 +3246,7 @@
+ 		.data		= &sysctl_anon_min_ratio,
+ 		.maxlen		= sizeof(u8),
+ 		.mode		= 0644,
+-		.proc_handler	= &vm_workingset_protection_update_handler,
++		.proc_handler	= proc_dou8vec_minmax,
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_ONE_HUNDRED,
+ 	},
+@@ -3255,7 +3255,7 @@
+ 		.data		= &sysctl_clean_low_ratio,
+ 		.maxlen		= sizeof(u8),
+ 		.mode		= 0644,
+-		.proc_handler	= &vm_workingset_protection_update_handler,
++		.proc_handler	= proc_dou8vec_minmax,
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_ONE_HUNDRED,
+ 	},
+@@ -3264,7 +3264,7 @@
+ 		.data		= &sysctl_clean_min_ratio,
+ 		.maxlen		= sizeof(u8),
+ 		.mode		= 0644,
+-		.proc_handler	= &vm_workingset_protection_update_handler,
++		.proc_handler	= proc_dou8vec_minmax,
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_ONE_HUNDRED,
+ 	},

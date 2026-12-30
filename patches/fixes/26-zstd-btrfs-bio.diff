@@ -1,0 +1,31 @@
+diff --git a/fs/btrfs/zstd.c b/fs/btrfs/zstd.c
+--- a/fs/btrfs/zstd.c
++++ b/fs/btrfs/zstd.c
+@@ -561,8 +561,7 @@
+ 			ZSTD_BTRFS_MAX_INPUT, workspace->mem, workspace->size);
+ 	if (!stream) {
+ 		pr_debug("BTRFS: zstd_init_dstream failed\n");
+-		ret = -EIO;
+-		goto done;
++		return -EIO;
+ 	}
+ 
+ 	workspace->in_buf.src = kmap(pages_in[page_in_index]);
+@@ -593,12 +592,14 @@
+ 		if (ret == 0)
+ 			break;
+ 
+-		if (workspace->in_buf.pos >= srclen)
+-			break;
+-
+ 		/* Check if we've hit the end of a frame */
+ 		if (ret2 == 0)
+ 			break;
++
++		if (workspace->in_buf.pos >= srclen) {
++			ret = -EIO;
++			goto done;
++		}
+ 
+ 		if (workspace->in_buf.pos == workspace->in_buf.size) {
+ 			kunmap(pages_in[page_in_index++]);

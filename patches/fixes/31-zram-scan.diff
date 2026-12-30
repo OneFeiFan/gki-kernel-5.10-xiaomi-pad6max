@@ -1,0 +1,86 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -340,13 +340,14 @@
+ 		struct device_attribute *attr, const char *buf, size_t len)
+ {
+ 	struct zram *zram = dev_to_zram(dev);
+-	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
++	unsigned long nr_pages;
+ 	int index, mark_nr = 0;
+ 
+ 	if (!sysfs_streq(buf, "all"))
+ 		return -EINVAL;
+ 
+ 	down_read(&zram->init_lock);
++	nr_pages = zram->disksize >> PAGE_SHIFT;
+ 	if (!init_done(zram)) {
+ 		up_read(&zram->init_lock);
+ 		return -EINVAL;
+@@ -385,13 +386,14 @@
+ 		struct device_attribute *attr, const char *buf, size_t len)
+ {
+ 	struct zram *zram = dev_to_zram(dev);
+-	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
++	unsigned long nr_pages;
+ 	unsigned int index;
+ 
+ 	if (!sysfs_streq(buf, "all"))
+ 		return -EINVAL;
+ 
+ 	down_read(&zram->init_lock);
++	nr_pages = zram->disksize >> PAGE_SHIFT;
+ 
+ 	if (!init_done(zram)) {
+ 		up_read(&zram->init_lock);
+@@ -1321,7 +1323,7 @@
+ 	char *kbuf;
+ 	ssize_t index, written = 0;
+ 	struct zram *zram = file->private_data;
+-	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
++	unsigned long nr_pages;
+ 	struct timespec64 ts;
+ 
+ 	kbuf = kvmalloc(count, GFP_KERNEL);
+@@ -1329,6 +1331,7 @@
+ 		return -ENOMEM;
+ 
+ 	down_read(&zram->init_lock);
++	nr_pages = zram->disksize >> PAGE_SHIFT;
+ 	if (!init_done(zram)) {
+ 		up_read(&zram->init_lock);
+ 		kvfree(kbuf);
+@@ -1544,7 +1547,7 @@
+ static ssize_t get_idle_or_new_pages(struct zram *zram,
+ 					char *buf, const bool idle)
+ {
+-	unsigned long index, nr_pages = zram->disksize >> PAGE_SHIFT;
++	unsigned long index, nr_pages;
+ 	unsigned long pages_nr[ZRAM_WB_IDLE_MAX + 1] = { 0 };
+ 	unsigned int max_idle_count = idle ? ZRAM_WB_IDLE_MAX : 0;
+ 	unsigned int min_idle_count = idle ? 1 : 0;
+@@ -1553,6 +1556,7 @@
+ 	size_t off = 0;
+ 
+ 	down_read(&zram->init_lock);
++	nr_pages = zram->disksize >> PAGE_SHIFT;
+ 
+ 	if (!init_done(zram))
+ 		goto out;
+@@ -1678,7 +1682,7 @@
+ 		struct device_attribute *attr, char *buf)
+ {
+ 	struct zram *zram = dev_to_zram(dev);
+-	unsigned long index, nr_pages = zram->disksize >> PAGE_SHIFT;
++	unsigned long index, nr_pages;
+ 	unsigned long pages_nr[ZRAM_WB_IDLE_MAX + 1] = { 0 };
+ 	unsigned long idle_count;
+ 	unsigned int i;
+@@ -1686,6 +1690,7 @@
+ 	size_t off = 0;
+ 
+ 	down_read(&zram->init_lock);
++	nr_pages = zram->disksize >> PAGE_SHIFT;
+ 	if (!init_done(zram))
+ 		goto out;
+ 

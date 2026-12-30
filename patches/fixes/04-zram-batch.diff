@@ -1,0 +1,445 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index 931c6a48f..339e6f661 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -447,11 +447,13 @@ static ssize_t writeback_limit_enable_store(struct device *dev,
+ 	if (kstrtoull(buf, 10, &val))
+ 		return ret;
+ 
++	mutex_lock(&zram->writeback_lock);
+ 	down_read(&zram->init_lock);
+ 	spin_lock(&zram->wb_limit_lock);
+ 	zram->wb_limit_enable = val;
+ 	spin_unlock(&zram->wb_limit_lock);
+ 	up_read(&zram->init_lock);
++	mutex_unlock(&zram->writeback_lock);
+ 	ret = len;
+ 
+ 	return ret;
+@@ -482,11 +484,13 @@ static ssize_t writeback_limit_store(struct device *dev,
+ 	if (kstrtoull(buf, 10, &val))
+ 		return ret;
+ 
++	mutex_lock(&zram->writeback_lock);
+ 	down_read(&zram->init_lock);
+ 	spin_lock(&zram->wb_limit_lock);
+ 	zram->bd_wb_limit = val;
+ 	spin_unlock(&zram->wb_limit_lock);
+ 	up_read(&zram->init_lock);
++	mutex_unlock(&zram->writeback_lock);
+ 	ret = len;
+ 
+ 	return ret;
+@@ -818,100 +822,71 @@ static bool writeback_parse_input(const char *buf,
+ 	return ret;
+ }
+ 
+-static int wait_for_writeback_batch(struct zram *zram, int start_blkidx, int nr_write,
+-					struct writeback_batch_pages *batch_pages)
++static int wait_for_writeback_batch(struct zram *zram, unsigned long start_blkidx,
++				    int nr_write, struct writeback_batch_pages *batch)
+ {
+ 	struct bio bio;
+ 	struct bio_vec bio_vecs[MAX_WRITEBACK_SIZE];
+-	int i, err, index;
+-	int wb_pages_nr = 0;
+-#ifdef CONFIG_MI_MEMORY_FREEZE
+-	bool mfz_flag;
+-#endif
++	int i, err = 0;
++	int committed = 0;
+ 
+ 	bio_init(&bio, bio_vecs, nr_write);
+ 	bio_set_dev(&bio, zram->bdev);
+ 	bio.bi_iter.bi_sector = start_blkidx * (PAGE_SIZE >> 9);
+ 	bio.bi_opf = REQ_OP_WRITE | REQ_SYNC;
+-
+-	for (i = 0; i < nr_write; i++)
+-		bio_add_page(&bio, batch_pages[i].page, PAGE_SIZE, 0);
+-
+-	err = submit_bio_wait(&bio);
+-	if (err) {
+-		for (i = 0; i < nr_write; i++) {
+-			index = batch_pages[i].index;
+-			zram_slot_lock(zram, index);
+-			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+-			zram_clear_flag(zram, index, ZRAM_IDLE);
+-			zram_clear_idle_count(zram, index);
+-#ifdef CONFIG_MI_MEMORY_FREEZE
+-			if (zram_test_flag(zram, index, ZRAM_WRITEBACK_UNLIMITED) &&
+-			    atomic64_read(&zram->stats.mf_bd_count) > 0)
+-				atomic64_dec(&zram->stats.mf_bd_count);
+-#endif
+-			zram_slot_unlock(zram, index);
+-			free_block_bdev(zram, start_blkidx + i);
++	for (i = 0; i < nr_write; i++) {
++		if (bio_add_page(&bio, batch[i].page, PAGE_SIZE, 0) != PAGE_SIZE) {
++			err = -EIO;
++			break;
+ 		}
+-		/*
+-		* Return last IO error unless every IO were
+-		* not suceeded.
+-		*/
+-		return 0;
+ 	}
++	if (!err) {
++		err = submit_bio_wait(&bio);
++		/* Charge submitted IO even if a slot is discarded before completion. */
++		spin_lock(&zram->wb_limit_lock);
++		if (zram->wb_limit_enable)
++			zram->bd_wb_limit -= (u64)nr_write << (PAGE_SHIFT - 12);
++		spin_unlock(&zram->wb_limit_lock);
++	}
++	bio_uninit(&bio);
+ 
+ 	for (i = 0; i < nr_write; i++) {
+-		index = batch_pages[i].index;
+-		atomic64_inc(&zram->stats.bd_writes);
+-		/*
+-		 * We released zram_slot_lock so need to check if the slot was
+-		 * changed. If there is freeing for the slot, we can catch it
+-		 * easily by zram_allocated.
+-		 * A subtle case is the slot is freed/reallocated/marked as
+-		 * ZRAM_IDLE again. To close the race, idle_store doesn't
+-		 * mark ZRAM_IDLE once it found the slot was ZRAM_UNDER_WB.
+-		 * Thus, we could close the race by checking ZRAM_IDLE bit.
+-		 */
++		u32 index = batch[i].index;
++
++		if (!err)
++			atomic64_inc(&zram->stats.bd_writes);
+ 		zram_slot_lock(zram, index);
+-#ifdef CONFIG_MI_MEMORY_FREEZE
+-		mfz_flag = zram_test_flag(zram, index, ZRAM_WRITEBACK_UNLIMITED);
+-#endif
+-		if (!zram_allocated(zram, index) ||
+-			  !zram_test_flag(zram, index, ZRAM_IDLE)) {
++		/* A freed or replaced slot loses IDLE, but the reservation
++		 * still belongs to the original batch, not the new slot.
++		 */
++		if (err || !zram_allocated(zram, index) ||
++		    !zram_test_flag(zram, index, ZRAM_IDLE)) {
+ 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+ 			zram_clear_flag(zram, index, ZRAM_IDLE);
+ 			zram_clear_idle_count(zram, index);
+ #ifdef CONFIG_MI_MEMORY_FREEZE
+-			if (mfz_flag && atomic64_read(&zram->stats.mf_bd_count) > 0)
++			if (batch[i].mfz)
+ 				atomic64_dec(&zram->stats.mf_bd_count);
+ #endif
+ 			zram_slot_unlock(zram, index);
+ 			free_block_bdev(zram, start_blkidx + i);
+ 			continue;
+ 		}
+-
+ 		zram_free_page(zram, index);
+ 		zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+ 		zram_set_flag(zram, index, ZRAM_WB);
+ #ifdef CONFIG_MI_MEMORY_FREEZE
+-		if (mfz_flag) {
+-			/* zram_free_page() dropped the tag; keep it on the written-back slot */
++		if (batch[i].mfz) {
+ 			zram_set_flag(zram, index, ZRAM_WRITEBACK_UNLIMITED);
+ 			atomic64_inc(&zram->stats.mf_bd_writes);
+ 		}
+ #endif
+ 		zram_set_element(zram, index, start_blkidx + i);
+-		wb_pages_nr++;
+-		// blk_idx = 0;
++		committed++;
+ 		atomic64_inc(&zram->stats.pages_stored);
+-		spin_lock(&zram->wb_limit_lock);
+-		if (zram->wb_limit_enable && zram->bd_wb_limit > 0)
+-			zram->bd_wb_limit -=  1UL << (PAGE_SHIFT - 12);
+-		spin_unlock(&zram->wb_limit_lock);
+ 		zram_slot_unlock(zram, index);
+ 	}
+-
+-	return wb_pages_nr;
++	return err ? err : committed;
+ }
+ 
+ #ifdef CONFIG_MI_MEMORY_FREEZE
+@@ -925,6 +900,8 @@ static bool extm_has_disk_quota(struct zram *zram)
+ 
+ 	if (zram->mfz_disk_quota == 0)
+ 		return true;
++	if (zram->mfz_disk_quota >= zram->nr_pages)
++		return false;
+ 
+ 	bd_count = atomic64_read(&zram->stats.bd_count);
+ 	mf_bd_count = atomic64_read(&zram->stats.mf_bd_count);
+@@ -938,13 +915,14 @@ static ssize_t writeback_store(struct device *dev,
+ 		struct device_attribute *attr, const char *buf, size_t len)
+ {
+ 	struct zram *zram = dev_to_zram(dev);
+-	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+-	unsigned long index, wb_max = ULONG_MAX;
++	unsigned long nr_pages, index = 0, wb_max = ULONG_MAX;
++	u64 remaining;
+ 	unsigned int wb_idle_min = ZRAM_WB_IDLE_DEFAULT;
+ 	unsigned int mf_cgroup = 0;
+ 	struct writeback_batch_pages batch_pages[MAX_WRITEBACK_SIZE];
+ 	int nr_write = 0, flush_count = 0;
+-	ssize_t ret = len;
++	ssize_t ret = 0;
++	int result;
+ 	int mode;
+ 	unsigned long blk_idx = 0, start_blkidx = 0, wb_pages_nr = 0;
+ 
+@@ -958,16 +936,16 @@ static ssize_t writeback_store(struct device *dev,
+ 		if (strncmp(buf, PAGE_WB_SIG, sizeof(PAGE_WB_SIG) - 1))
+ 			return -EINVAL;
+ 
+-		if (kstrtol(buf + sizeof(PAGE_WB_SIG) - 1, 10, &index) ||
+-				index >= nr_pages)
++		if (kstrtoul(buf + sizeof(PAGE_WB_SIG) - 1, 10, &index))
+ 			return -EINVAL;
+-
+-		nr_pages = 1;
+ 		mode = PAGE_WRITEBACK;
+ 	}
+ 
++	if (mutex_lock_interruptible(&zram->writeback_lock))
++		return -EINTR;
+ 	down_read(&zram->init_lock);
+-	if (!init_done(zram)) {
++	nr_pages = zram->disksize >> PAGE_SHIFT;
++	if (!init_done(zram) || index >= nr_pages) {
+ 		ret = -EINVAL;
+ 		goto release_init_lock;
+ 	}
+@@ -982,7 +960,23 @@ static ssize_t writeback_store(struct device *dev,
+ 		goto release_init_lock;
+ 	}
+ 
+-	for (; nr_pages != 0; index++, nr_pages--) {
++	if (mode == PAGE_WRITEBACK)
++		nr_pages = 1;
++	/* Reserve room when queuing, not only after a full batch returns.
++	 * Writers and limit changes are serialized by writeback_lock.
++	 */
++	remaining = wb_max;
++	if (zram->wb_limit_enable) {
++		u64 budget = zram->bd_wb_limit >> (PAGE_SHIFT - 12);
++
++		if (!budget && remaining) {
++			ret = -EIO;
++			goto release_init_lock;
++		}
++		remaining = min(remaining, budget);
++	}
++
++	for (; nr_pages && remaining; index++, nr_pages--) {
+ 		struct bio_vec bvec;
+ 
+ 		/*
+@@ -999,14 +993,6 @@ static ssize_t writeback_store(struct device *dev,
+ 			break;
+ 		}
+ 
+-		spin_lock(&zram->wb_limit_lock);
+-		if (zram->wb_limit_enable && !zram->bd_wb_limit) {
+-			spin_unlock(&zram->wb_limit_lock);
+-			ret = -EIO;
+-			break;
+-		}
+-		spin_unlock(&zram->wb_limit_lock);
+-
+ 		if (!blk_idx) {
+ 			blk_idx = alloc_block_bdev(zram);
+ 			if (!blk_idx) {
+@@ -1019,16 +1005,18 @@ static ssize_t writeback_store(struct device *dev,
+ 
+ 		if (nr_write >= MAX_WRITEBACK_SIZE ||
+ 				(start_blkidx + nr_write != blk_idx)) {
+-			wb_pages_nr += wait_for_writeback_batch(zram, start_blkidx,
+-								nr_write, batch_pages);
++			result = wait_for_writeback_batch(zram, start_blkidx,
++							  nr_write, batch_pages);
+ 			start_blkidx = blk_idx;
+ 			nr_write = 0;
+ 			flush_count++;
++			if (result < 0) {
++				ret = result;
++				break;
++			}
++			wb_pages_nr += result;
+ 		}
+ 
+-		if (wb_pages_nr >= wb_max)
+-			break;
+-
+ 		bvec.bv_page = zram->writeback_pages + nr_write;
+ 		bvec.bv_len = PAGE_SIZE;
+ 		bvec.bv_offset = 0;
+@@ -1060,8 +1048,8 @@ static ssize_t writeback_store(struct device *dev,
+ 		    !zram_test_flag(zram, index, ZRAM_WRITEBACK_UNLIMITED) &&
+ 		    !extm_has_disk_quota(zram))
+ 			goto next;
+-		if (zram_test_flag(zram, index, ZRAM_WRITEBACK_UNLIMITED))
+-			atomic64_inc(&zram->stats.mf_bd_count);
++		batch_pages[nr_write].mfz =
++			zram_test_flag(zram, index, ZRAM_WRITEBACK_UNLIMITED);
+ #endif
+ 		/*
+ 		 * Clearing ZRAM_UNDER_WB is duty of caller.
+@@ -1071,20 +1059,22 @@ static ssize_t writeback_store(struct device *dev,
+ 		/* Need for hugepage writeback racing */
+ 		zram_set_flag(zram, index, ZRAM_IDLE);
+ 		zram_slot_unlock(zram, index);
+-		if (zram_bvec_read(zram, &bvec, index, 0, NULL)) {
++		result = zram_bvec_read(zram, &bvec, index, 0, NULL);
++		if (result) {
+ 			zram_slot_lock(zram, index);
+ 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+ 			zram_clear_flag(zram, index, ZRAM_IDLE);
+ 			zram_clear_idle_count(zram, index);
+-#ifdef CONFIG_MI_MEMORY_FREEZE
+-			if (zram_test_flag(zram, index, ZRAM_WRITEBACK_UNLIMITED) &&
+-			    atomic64_read(&zram->stats.mf_bd_count) > 0)
+-				atomic64_dec(&zram->stats.mf_bd_count);
+-#endif
+ 			zram_slot_unlock(zram, index);
+-			continue;
++			ret = result < 0 ? result : -EIO;
++			break;
+ 		}
+ 
++#ifdef CONFIG_MI_MEMORY_FREEZE
++		if (batch_pages[nr_write].mfz)
++			atomic64_inc(&zram->stats.mf_bd_count);
++#endif
++		remaining--;
+ 		batch_pages[nr_write].page = bvec.bv_page;
+ 		batch_pages[nr_write].index = index;
+ 		nr_write++;
+@@ -1094,8 +1084,14 @@ static ssize_t writeback_store(struct device *dev,
+ 		zram_slot_unlock(zram, index);
+ 	}
+ 	if (nr_write) {
+-		wb_pages_nr += wait_for_writeback_batch(zram, start_blkidx,
+-							nr_write, batch_pages);
++		result = wait_for_writeback_batch(zram, start_blkidx,
++						  nr_write, batch_pages);
++		if (result < 0) {
++			if (!ret)
++				ret = result;
++		} else {
++			wb_pages_nr += result;
++		}
+ 		flush_count++;
+ 	}
+ 	if (blk_idx)
+@@ -1103,6 +1099,7 @@ static ssize_t writeback_store(struct device *dev,
+ 
+ release_init_lock:
+ 	up_read(&zram->init_lock);
++	mutex_unlock(&zram->writeback_lock);
+ 
+ 	pr_info("Flush finished. Mode %d, flush %lu pages, flush count %d\n", mode, wb_pages_nr, flush_count);
+ 	return ret ? ret : len;
+@@ -1609,11 +1606,13 @@ static ssize_t mfz_enable_store(struct device *dev,
+ 	if (kstrtouint(buf, 10, &val))
+ 		return -EINVAL;
+ 
++	mutex_lock(&zram->writeback_lock);
+ 	down_read(&zram->init_lock);
+ 	spin_lock(&zram->wb_limit_lock);
+ 	zram->mfz_enable = !!val;
+ 	spin_unlock(&zram->wb_limit_lock);
+ 	up_read(&zram->init_lock);
++	mutex_unlock(&zram->writeback_lock);
+ 
+ 	return len;
+ }
+@@ -1635,15 +1634,18 @@ static ssize_t mfz_disk_quota_store(struct device *dev,
+ 	if (kstrtoul(buf, 10, &val))
+ 		return -EINVAL;
+ 
++	mutex_lock(&zram->writeback_lock);
+ 	down_read(&zram->init_lock);
+ 	if (val > zram->nr_pages) {
+ 		up_read(&zram->init_lock);
++		mutex_unlock(&zram->writeback_lock);
+ 		return -EINVAL;
+ 	}
+ 	spin_lock(&zram->wb_limit_lock);
+ 	zram->mfz_disk_quota = val;
+ 	spin_unlock(&zram->wb_limit_lock);
+ 	up_read(&zram->init_lock);
++	mutex_unlock(&zram->writeback_lock);
+ 	pr_info("mfz_quota: %lu\n", val);
+ 
+ 	return len;
+@@ -2843,6 +2845,7 @@ static int zram_add(void)
+ 
+ 	init_rwsem(&zram->init_lock);
+ #ifdef CONFIG_ZRAM_WRITEBACK
++	mutex_init(&zram->writeback_lock);
+ 	spin_lock_init(&zram->wb_limit_lock);
+ #ifdef CONFIG_MI_MEMORY_FREEZE
+ 	/*
+@@ -2852,12 +2855,6 @@ static int zram_add(void)
+ 	zram->mfz_enable = 1;
+ 	zram->mfz_disk_quota = 0;
+ #endif
+-	zram->writeback_pages = alloc_pages(GFP_KERNEL, MAX_WRITEBACK_ORDER);
+-	if (zram->writeback_pages)
+-		split_page(zram->writeback_pages, MAX_WRITEBACK_ORDER);
+-	else
+-		pr_err("Error allocating writeback batch pages for device %d\n",
+-			device_id);
+ #endif
+ 	queue = blk_alloc_queue(NUMA_NO_NODE);
+ 	if (!queue) {
+@@ -2876,6 +2873,14 @@ static int zram_add(void)
+ 		goto out_free_queue;
+ 	}
+ 
++#ifdef CONFIG_ZRAM_WRITEBACK
++	zram->writeback_pages = alloc_pages(GFP_KERNEL, MAX_WRITEBACK_ORDER);
++	if (zram->writeback_pages)
++		split_page(zram->writeback_pages, MAX_WRITEBACK_ORDER);
++	else
++		pr_err("Error allocating writeback batch pages for device %d\n",
++			device_id);
++#endif
+ 	zram->disk->major = zram_major;
+ 	zram->disk->first_minor = device_id;
+ 	zram->disk->fops = &zram_devops;
+diff --git a/drivers/block/zram/zram_drv.h b/drivers/block/zram/zram_drv.h
+index 6d00887f5..837326397 100644
+--- a/drivers/block/zram/zram_drv.h
++++ b/drivers/block/zram/zram_drv.h
+@@ -16,6 +16,7 @@
+ #define _ZRAM_DRV_H_
+ 
+ #include <linux/rwsem.h>
++#include <linux/mutex.h>
+ #include <linux/zsmalloc.h>
+ #include <linux/crypto.h>
+ 
+@@ -76,7 +77,10 @@ enum zram_pageflags {
+ struct writeback_batch_pages
+ {
+ 	struct page *page;
+-	int index;
++	u32 index;
++#ifdef CONFIG_MI_MEMORY_FREEZE
++	bool mfz;
++#endif
+ };
+ #endif
+ 
+@@ -173,7 +177,8 @@ struct zram {
+ 	unsigned int old_block_size;
+ 	unsigned long *bitmap;
+ 	unsigned long nr_pages;
+-	/* for batch writeback */
++	/* One writer owns the staging pages and budget. Take before init_lock. */
++	struct mutex writeback_lock;
+ 	struct page *writeback_pages;
+ #endif
+ #ifdef CONFIG_ZRAM_MEMORY_TRACKING

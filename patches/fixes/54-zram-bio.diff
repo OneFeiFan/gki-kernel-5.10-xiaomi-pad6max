@@ -1,0 +1,212 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index a0fb8f1eefa4adfd97d6491ac615553498fe25a3..b4171396386d88a3b9e39b1099a83e9439fd87c4 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -28,6 +28,7 @@
+ 
+ #include <linux/module.h>
+ #include <linux/kernel.h>
++#include <linux/kcompressd.h>
+ #include <linux/bio.h>
+ #include <linux/bitops.h>
+ #include <linux/blkdev.h>
+@@ -2833,6 +2834,14 @@
+ 	.owner = THIS_MODULE
+ };
+ 
++#if defined(CONFIG_SWAP) && defined(CONFIG_ZRAM) && defined(CONFIG_ZRAM_WRITEBACK)
++/* Only a successful backing_dev setup selects these operations. */
++bool zram_is_wb_disk(const struct gendisk *disk)
++{
++	return READ_ONCE(disk->fops) == &zram_wb_devops;
++}
++#endif
++
+ static DEVICE_ATTR_WO(compact);
+ static DEVICE_ATTR_RW(disksize);
+ static DEVICE_ATTR_RO(initstate);
+diff --git a/include/linux/kcompressd.h b/include/linux/kcompressd.h
+index 727ff96748129953c6f42e5f691b514006baa75f..c074907e7ae9523a7321959bcee818607f79afc0 100644
+--- a/include/linux/kcompressd.h
++++ b/include/linux/kcompressd.h
+@@ -24,4 +24,9 @@
+ 
+ extern struct kcompress_t kcompress_data[MAX_NUMNODES];
+ 
++#if defined(CONFIG_SWAP) && defined(CONFIG_ZRAM) && defined(CONFIG_ZRAM_WRITEBACK)
++struct gendisk;
++bool zram_is_wb_disk(const struct gendisk *disk);
++#endif
++
+ #endif /* _LINUX_KCOMPRESSD_H */
+diff --git a/mm/page_io.c b/mm/page_io.c
+index 94b28a6548e851109af0f2daf70ce55d78b202c0..dbf78a6f4e4b63d1e454b75bc5b90e2e1b991027 100644
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include <linux/mm.h>
++#include <linux/moduleparam.h>
+ #include <linux/kernel_stat.h>
+ #include <linux/gfp.h>
+ #include <linux/pagemap.h>
+@@ -340,6 +341,150 @@
+ #else
+ #define bio_associate_blkg_from_page(bio, page)		do { } while (0)
+ #endif /* CONFIG_MEMCG && CONFIG_BLK_CGROUP */
++
++#if defined(CONFIG_ZRAM) && defined(CONFIG_ZRAM_WRITEBACK)
++static unsigned int zram_bio __read_mostly;
++
++struct zram_bio_counts {
++	atomic64_t backed, source, sync, filtered, eligible;
++	atomic64_t plug, nested, blkg;
++	atomic64_t offline, full, ready;
++};
++
++static struct zram_bio_counts zram_counts;
++
++static int zram_bio_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int mode;
++	int ret;
++
++	ret = kstrtouint(val, 0, &mode);
++	if (ret)
++		return ret;
++	if (mode > 1)
++		return -EINVAL;
++	WRITE_ONCE(zram_bio, mode);
++	return 0;
++}
++
++static const struct kernel_param_ops zram_bio_ops = {
++	.set = zram_bio_set,
++	.get = param_get_uint,
++};
++module_param_cb(zram_bio, &zram_bio_ops, &zram_bio, 0600);
++MODULE_PARM_DESC(zram_bio, "Observe swap writes to writeback ZRAM (0 off, 1 count)");
++
++static int zram_bio_stats_get(char *buf, const struct kernel_param *kp)
++{
++	const struct zram_bio_counts *c = &zram_counts;
++	int n;
++
++	n = scnprintf(buf, PAGE_SIZE, "enabled %u\n", READ_ONCE(zram_bio));
++	n += scnprintf(buf + n, PAGE_SIZE - n,
++		       "backed %lld source %lld sync %lld filtered %lld eligible %lld",
++		       atomic64_read(&c->backed), atomic64_read(&c->source),
++		       atomic64_read(&c->sync), atomic64_read(&c->filtered),
++		       atomic64_read(&c->eligible));
++	n += scnprintf(buf + n, PAGE_SIZE - n,
++		       " plug %lld nested %lld blkg %lld offline %lld full %lld ready %lld\n",
++		       atomic64_read(&c->plug), atomic64_read(&c->nested),
++		       atomic64_read(&c->blkg), atomic64_read(&c->offline),
++		       atomic64_read(&c->full), atomic64_read(&c->ready));
++	return n;
++}
++
++/* Boot parameters can reach .set even for a read-only sysfs attribute. */
++static int zram_bio_stats_set(const char *val, const struct kernel_param *kp)
++{
++	return -EPERM;
++}
++
++static const struct kernel_param_ops zram_bio_stats_ops = {
++	.set = zram_bio_stats_set,
++	.get = zram_bio_stats_get,
++};
++module_param_cb(zram_bio_stats, &zram_bio_stats_ops, NULL, 0400);
++
++/* PF_KSWAPD alone also matches the Kcompressd consumer. */
++static bool zram_bio_kswapd(pg_data_t *pgdat)
++{
++	int i;
++
++	if (!current_is_kswapd())
++		return false;
++	if (current == READ_ONCE(pgdat->kswapd))
++		return true;
++	for (i = 0; i < MAX_KSWAPD_THREADS; i++)
++		if (current == READ_ONCE(pgdat->mkswapd[i]))
++			return true;
++	return false;
++}
++
++/*
++ * Observe the completed BIO setup while the caller still holds the page
++ * lock. Do not transfer ownership or move submission out of its task.
++ */
++static void observe_zram_bio(struct page *page, struct swap_info_struct *sis,
++			     struct writeback_control *wbc, struct bio *bio)
++{
++	const unsigned long required = SWP_BLKDEV | SWP_VALID | SWP_WRITEOK;
++	struct zram_bio_counts *c = &zram_counts;
++	struct kcompress_t *kc;
++	atomic64_t *state;
++	unsigned long flags;
++	int nid;
++
++	if (likely(!READ_ONCE(zram_bio)) || !zram_is_wb_disk(bio->bi_disk))
++		return;
++
++	atomic64_inc(&c->backed);
++	flags = READ_ONCE(sis->flags);
++	if ((flags & SWP_SYNCHRONOUS_IO) || wbc->sync_mode != WB_SYNC_NONE ||
++	    wbc->for_sync || (bio->bi_opf & REQ_SYNC)) {
++		atomic64_inc(&c->sync);
++		return;
++	}
++	nid = numa_node_id();
++	if (!wbc->for_reclaim || !zram_bio_kswapd(NODE_DATA(nid))) {
++		atomic64_inc(&c->source);
++		return;
++	}
++	if ((flags & (required | SWP_FS_OPS)) != required ||
++	    bio->bi_opf != (REQ_OP_WRITE | REQ_SWAP) || !PageAnon(page) ||
++	    !PageSwapCache(page) || !PageLocked(page) || PageWriteback(page) ||
++	    PageCompound(page)) {
++		atomic64_inc(&c->filtered);
++		return;
++	}
++
++	atomic64_inc(&c->eligible);
++	if (current->plug)
++		atomic64_inc(&c->plug);
++	if (current->bio_list)
++		atomic64_inc(&c->nested);
++#ifdef CONFIG_BLK_CGROUP
++	if (bio->bi_blkg)
++		atomic64_inc(&c->blkg);
++#endif
++
++	/* Match the existing page producer. This snapshot reserves no slot. */
++	kc = &kcompress_data[nid];
++	spin_lock(&kc->producer_lock);
++	if (!kc->accepting)
++		state = &c->offline;
++	else if (kfifo_avail(&kc->kcompress_fifo) < sizeof(page))
++		state = &c->full;
++	else
++		state = &c->ready;
++	spin_unlock(&kc->producer_lock);
++	atomic64_inc(state);
++}
++#else
++static inline void observe_zram_bio(struct page *page, struct swap_info_struct *sis,
++				    struct writeback_control *wbc, struct bio *bio)
++{
++}
++#endif
+ 
+ int __swap_writepage(struct page *page, struct writeback_control *wbc,
+ 		bio_end_io_t end_write_func)
+@@ -408,6 +553,7 @@
+ 	}
+ 	bio->bi_opf = REQ_OP_WRITE | REQ_SWAP | wbc_to_write_flags(wbc);
+ 	bio_associate_blkg_from_page(bio, page);
++	observe_zram_bio(page, sis, wbc, bio);
+ 	trace_android_vh_count_swpout_vm_event(sis, page, &skip);
+ 	if (!skip)
+ 		count_swpout_vm_event(page);

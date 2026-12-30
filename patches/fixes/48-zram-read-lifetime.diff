@@ -1,0 +1,313 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -726,44 +726,83 @@
+ 	atomic64_dec(&zram->stats.bd_count);
+ }
+ 
++struct zram_wb_read {
++	struct zram_wb_read *next;
++	struct zram *zram;
++	struct bio *parent;
++	unsigned long entry;
++	bool release;
++};
++
++/* The caller still owns the slot lock, so its backing block is stable. */
++static void pin_wb_read(struct zram *zram, struct zram_wb_read *rd,
++			unsigned long entry)
++{
++	unsigned int bucket = entry % ARRAY_SIZE(zram->wb_reads);
++	unsigned long flags;
++
++	rd->entry = entry;
++	rd->zram = zram;
++	rd->release = false;
++	spin_lock_irqsave(&zram->wb_read_lock, flags);
++	rd->next = zram->wb_reads[bucket];
++	zram->wb_reads[bucket] = rd;
++	spin_unlock_irqrestore(&zram->wb_read_lock, flags);
++}
++
++/*
++ * A NULL reader drops the slot's ownership. Hand the obligation to free
++ * the block to one outstanding reader until the last one finishes. No
++ * new reader can join this block once the slot has detached from it.
++ */
++static void put_wb_block(struct zram *zram, unsigned long entry,
++			 struct zram_wb_read *rd)
++{
++	unsigned int bucket = entry % ARRAY_SIZE(zram->wb_reads);
++	struct zram_wb_read **link, *other;
++	unsigned long flags;
++
++	spin_lock_irqsave(&zram->wb_read_lock, flags);
++	if (rd) {
++		link = &zram->wb_reads[bucket];
++		while (*link && *link != rd)
++			link = &(*link)->next;
++		if (WARN_ON_ONCE(!*link))
++			goto out;
++		*link = rd->next;
++		if (!rd->release)
++			goto out;
++	}
++	for (other = zram->wb_reads[bucket]; other; other = other->next) {
++		if (other->entry == entry) {
++			other->release = true;
++			goto out;
++		}
++	}
++	free_block_bdev(zram, entry);
++out:
++	spin_unlock_irqrestore(&zram->wb_read_lock, flags);
++}
++
+ static void zram_page_end_io(struct bio *bio)
+ {
+-	struct page *page = bio_first_page_all(bio);
+-
+-	page_endio(page, op_is_write(bio_op(bio)),
+-			blk_status_to_errno(bio->bi_status));
+-	bio_put(bio);
+-}
+-
+-/*
+- * Returns 1 if the submission is successful.
+- */
+-static int read_from_bdev_async(struct zram *zram, struct bio_vec *bvec,
+-			unsigned long entry, struct bio *parent)
+-{
+-	struct bio *bio;
+-
+-	bio = bio_alloc(GFP_ATOMIC, 1);
+-	if (!bio)
+-		return -ENOMEM;
+-
+-	bio->bi_iter.bi_sector = entry * (PAGE_SIZE >> 9);
+-	bio_set_dev(bio, zram->bdev);
+-	if (!bio_add_page(bio, bvec->bv_page, bvec->bv_len, bvec->bv_offset)) {
++	struct zram_wb_read *rd = bio->bi_private;
++	struct bio *parent = rd->parent;
++
++	put_wb_block(rd->zram, rd->entry, rd);
++	kfree(rd);
++
++	if (parent) {
++		/* Match bio_chain() while retaining the pin in bi_private. */
++		if (bio->bi_status && !parent->bi_status)
++			parent->bi_status = bio->bi_status;
+ 		bio_put(bio);
+-		return -EIO;
+-	}
+-
+-	if (!parent) {
+-		bio->bi_opf = REQ_OP_READ;
+-		bio->bi_end_io = zram_page_end_io;
++		bio_endio(parent);
+ 	} else {
+-		bio->bi_opf = parent->bi_opf;
+-		bio_chain(bio, parent);
+-	}
+-
+-	submit_bio(bio);
+-	return 1;
++		page_endio(bio_first_page_all(bio), false,
++			   blk_status_to_errno(bio->bi_status));
++		bio_put(bio);
++	}
+ }
+ 
+ #define PAGE_WB_SIG "page_index="
+@@ -1110,72 +1149,104 @@
+ 
+ struct zram_work {
+ 	struct work_struct work;
+-	struct zram *zram;
+-	unsigned long entry;
+ 	struct bio *bio;
+-	struct bio_vec bvec;
++	int ret;
+ };
+ 
+ #if PAGE_SIZE != 4096
+ static void zram_sync_read(struct work_struct *work)
+ {
+ 	struct zram_work *zw = container_of(work, struct zram_work, work);
+-	struct zram *zram = zw->zram;
+-	unsigned long entry = zw->entry;
+-	struct bio *bio = zw->bio;
+-
+-	read_from_bdev_async(zram, &zw->bvec, entry, bio);
++
++	zw->ret = submit_bio_wait(zw->bio);
+ }
+ 
+ /*
+- * Block layer want one ->submit_bio to be active at a time, so if we use
+- * chained IO with parent IO in same context, it's a deadlock. To avoid that,
+- * use a worker thread context.
++ * A partial read or read-modify-write needs its temporary page now.
++ * Submit on another task to avoid nesting in the parent's bio list.
+  */
+-static int read_from_bdev_sync(struct zram *zram, struct bio_vec *bvec,
+-				unsigned long entry, struct bio *bio)
+-{
+-	struct zram_work work;
+-
+-	work.bvec = *bvec;
+-	work.zram = zram;
+-	work.entry = entry;
+-	work.bio = bio;
++static int read_from_bdev_sync(struct bio *bio)
++{
++	struct zram_work work = { .bio = bio };
+ 
+ 	INIT_WORK_ONSTACK(&work.work, zram_sync_read);
+ 	queue_work(system_unbound_wq, &work.work);
+ 	flush_work(&work.work);
+ 	destroy_work_on_stack(&work.work);
+ 
+-	return 1;
++	return work.ret;
+ }
+ #else
+-static int read_from_bdev_sync(struct zram *zram, struct bio_vec *bvec,
+-				unsigned long entry, struct bio *bio)
++static int read_from_bdev_sync(struct bio *bio)
+ {
+ 	WARN_ON(1);
+ 	return -EIO;
+ }
+ #endif
+ 
+-static int read_from_bdev(struct zram *zram, struct bio_vec *bvec,
+-			unsigned long entry, struct bio *parent, bool sync)
+-{
++/* Called with the slot locked. Always returns with it unlocked. */
++static int read_from_bdev(struct zram *zram, u32 index, struct page *page,
++			  struct bio *parent, bool sync)
++{
++	struct zram_wb_read *rd;
++	struct bio *bio;
++	int ret = -ENOMEM;
++
++	rd = kmalloc(sizeof(*rd), GFP_ATOMIC);
++	if (rd) {
++		rd->parent = parent;
++		pin_wb_read(zram, rd, zram_get_element(zram, index));
++	}
++	zram_slot_unlock(zram, index);
++	if (!rd)
++		return -ENOMEM;
++
++	bio = bio_alloc(GFP_ATOMIC, 1);
++	if (!bio)
++		goto unpin;
++	bio->bi_iter.bi_sector = rd->entry * (PAGE_SIZE >> 9);
++	bio_set_dev(bio, zram->bdev);
++	if (bio_add_page(bio, page, PAGE_SIZE, 0) != PAGE_SIZE) {
++		ret = -EIO;
++		goto put;
++	}
++
+ 	atomic64_inc(&zram->stats.bd_reads);
+-	if (sync)
+-		return read_from_bdev_sync(zram, bvec, entry, parent);
+-	else
+-		return read_from_bdev_async(zram, bvec, entry, parent);
++	bio->bi_opf = REQ_OP_READ;
++	if (sync) {
++		ret = read_from_bdev_sync(bio);
++		goto put;
++	}
++	bio->bi_private = rd;
++	bio->bi_end_io = zram_page_end_io;
++	if (parent) {
++		bio->bi_opf = parent->bi_opf;
++		bio_inc_remaining(parent);
++	}
++	submit_bio(bio);
++	return 1;
++put:
++	bio_put(bio);
++unpin:
++	put_wb_block(zram, rd->entry, rd);
++	kfree(rd);
++	return ret;
+ }
+ #else
++struct zram_wb_read;
++
+ static inline void reset_bdev(struct zram *zram) {};
+-static int read_from_bdev(struct zram *zram, struct bio_vec *bvec,
+-			unsigned long entry, struct bio *parent, bool sync)
+-{
++static int read_from_bdev(struct zram *zram, u32 index, struct page *page,
++			  struct bio *parent, bool sync)
++{
++	zram_slot_unlock(zram, index);
+ 	return -EIO;
+ }
+ 
+-static void free_block_bdev(struct zram *zram, unsigned long blk_idx) {};
++static void put_wb_block(struct zram *zram, unsigned long entry,
++			 struct zram_wb_read *rd)
++{
++}
+ #endif
+ 
+ #ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
+@@ -2083,7 +2154,7 @@
+ 
+ 	if (zram_test_flag(zram, index, ZRAM_WB)) {
+ 		zram_clear_flag(zram, index, ZRAM_WB);
+-		free_block_bdev(zram, zram_get_element(zram, index));
++		put_wb_block(zram, zram_get_element(zram, index), NULL);
+ 		goto out;
+ 	}
+ 
+@@ -2127,21 +2198,12 @@
+ 
+ 	zram_slot_lock(zram, index);
+ 	if (zram_test_flag(zram, index, ZRAM_WB)) {
+-		struct bio_vec bvec;
+-
+ #ifdef CONFIG_MI_MEMORY_FREEZE
+ 		if (zram_test_flag(zram, index, ZRAM_WRITEBACK_UNLIMITED))
+ 			atomic64_inc(&zram->stats.mf_bd_reads);
+ #endif
+ 
+-		zram_slot_unlock(zram, index);
+-
+-		bvec.bv_page = page;
+-		bvec.bv_len = PAGE_SIZE;
+-		bvec.bv_offset = 0;
+-		return read_from_bdev(zram, &bvec,
+-				zram_get_element(zram, index),
+-				bio, partial_io);
++		return read_from_bdev(zram, index, page, bio, partial_io);
+ 	}
+ 
+ 	handle = zram_get_handle(zram, index);
+@@ -2862,6 +2924,7 @@
+ #ifdef CONFIG_ZRAM_WRITEBACK
+ 	mutex_init(&zram->writeback_lock);
+ 	spin_lock_init(&zram->wb_limit_lock);
++	spin_lock_init(&zram->wb_read_lock);
+ #ifdef CONFIG_MI_MEMORY_FREEZE
+ 	/*
+ 	 * Xiaomi's default: on. PerfInit only ever writes 0 here (when
+diff --git a/drivers/block/zram/zram_drv.h b/drivers/block/zram/zram_drv.h
+--- a/drivers/block/zram/zram_drv.h
++++ b/drivers/block/zram/zram_drv.h
+@@ -179,6 +179,9 @@
+ 	unsigned long nr_pages;
+ 	/* One writer owns the staging pages and budget. Take before init_lock. */
+ 	struct mutex writeback_lock;
++	/* Only outstanding reads occupy entries. Indexed by backing block. */
++	spinlock_t wb_read_lock;
++	struct zram_wb_read *wb_reads[64];
+ 	struct page *writeback_pages;
+ #endif
+ #ifdef CONFIG_ZRAM_MEMORY_TRACKING

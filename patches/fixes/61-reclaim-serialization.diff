@@ -1,0 +1,78 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1179,6 +1179,7 @@
+ 	struct file_reclaim_stats stats;
+ 	unsigned long next_fifo;
+ 	bool thread_failed;
++	bool slab_busy;
+ 	struct work_struct work;
+ 	struct list_head pages;
+ 	pg_data_t *pgdat;
+@@ -1274,7 +1275,7 @@
+ 	bool accepted = false;
+ 
+ 	spin_lock(&file_reclaim_lock);
+-	if (q->wq && file_reclaim_enabled() &&
++	if (q->wq && !q->slab_busy && file_reclaim_enabled() &&
+ 	    file_reclaim_fits(q->pending, q->busy, nr) &&
+ 	    file_reclaim_headroom(pgdat, q->pending + q->busy + nr)) {
+ 		list_add_tail(&page->lru, &q->pages);
+@@ -1982,9 +1983,10 @@
+ {
+ 	struct sched_param param = { .sched_priority = 1 };
+ 
++	/* The dispatch decision predates any runtime change in policy. */
++	state->dedicated = true;
+ 	if (!READ_ONCE(async_dedicated))
+ 		return;
+-	state->dedicated = true;
+ 	state->want_affinity = READ_ONCE(async_avoid_high);
+ 	if (state->want_affinity)
+ 		state->affinity = file_reclaim_affinity(&state->saved);
+@@ -3492,7 +3494,6 @@
+ 	gfp_t mask;
+ 	int nid;
+ 	int priority;
+-	bool busy;
+ 	u64 queued;
+ 	u64 completed;
+ 	u64 pages;
+@@ -3526,7 +3527,7 @@
+ 	spin_lock(&file_reclaim_lock);
+ 	job->pages += state.reclaimed_slab;
+ 	job->completed++;
+-	job->busy = false;
++	file_queues[job->nid].slab_busy = false;
+ 	spin_unlock(&file_reclaim_lock);
+ }
+ 
+@@ -3551,7 +3552,7 @@
+ 		   (sc->gfp_mask & mask) != mask || READ_ONCE(pgdat->kswapd_failures) ||
+ 		   sc->nr_reclaimed < SWAP_CLUSTER_MAX) {
+ 		job->pressure++;
+-	} else if (!q->wq || q->pending || q->busy || job->busy) {
++	} else if (!q->wq || q->pending || q->busy || q->slab_busy) {
+ 		job->occupied++;
+ 	} else if (time_before(jiffies, job->next)) {
+ 		job->limited++;
+@@ -3562,7 +3563,7 @@
+ 		job->nid = pgdat->node_id;
+ 		accepted = queue_work(q->wq, &job->work);
+ 		if (accepted) {
+-			job->busy = true;
++			q->slab_busy = true;
+ 			job->queued++;
+ 			job->next = jiffies + HZ;
+ 		} else {
+@@ -3584,8 +3585,8 @@
+ 
+ 		spin_lock(&file_reclaim_lock);
+ 		seq_printf(m, "node %d busy %u queued %llu completed %llu pages %llu pressure %llu occupied %llu limited %llu vendor %llu\n",
+-			   nid, job->busy, job->queued, job->completed, job->pages,
+-			   job->pressure, job->occupied, job->limited, job->vendor);
++			   nid, file_queues[nid].slab_busy, job->queued, job->completed,
++			   job->pages, job->pressure, job->occupied, job->limited, job->vendor);
+ 		spin_unlock(&file_reclaim_lock);
+ 	}
+ 	return 0;
