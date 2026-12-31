@@ -1,6 +1,6 @@
 # yudi 原生 macOS 宿主内核
 
-本分支为小米平板 6 Max 14 的 OrangeFox 和 YudiGpu 提供 Linux 5.10.272 FKI。设备使用的四项内存分配改动已合入 [source](source/)。构建入口只导出这份源码，沿用原构建时间和工具链。
+本分支为小米平板 6 Max 14 的 OrangeFox 和 YudiGpu 提供 Linux 5.10.272 FKI。[默认构建](docs/building.md)从 [source](source/) 导出已合入四项内存分配改动的源码，沿用原构建时间和工具链。下表记录普通启动包的配套。16 GiB 机型上已验证的 12,608 MiB 独占池另用[橙狐独占构建](docs/building.md#橙狐独占构建)。
 
 | 核对项 | 值 |
 | --- | --- |

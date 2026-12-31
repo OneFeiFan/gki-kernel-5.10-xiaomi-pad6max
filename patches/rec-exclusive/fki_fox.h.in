@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Optional yudi 16 GiB build. Included once by fki_main.c. */
+#include <asm/early_ioremap.h>
+#include <crypto/sha.h>
+#include <linux/initrd.h>
+#include <linux/of_fdt.h>
+#include <linux/mutex.h>
+
+#define FOX_RD_BYTES 63349120UL
+#define VENDOR_RD_BYTES 23760920UL
+#define GENERIC_RD_BYTES 1867873UL
+#define FOX_COMBINED (FOX_RD_BYTES + VENDOR_RD_BYTES + GENERIC_RD_BYTES)
+#define FOX_TARGET_MIB @MIB@UL
+#define FOX_HOST_MIB 5632UL
+
+static bool fox_matched __initdata;
+static phys_addr_t fox_rd_start __initdata;
+static unsigned long fox_rd_size __initdata;
+static phys_addr_t fox_base __ro_after_init;
+static unsigned long exclusive_mb __ro_after_init;
+module_param(exclusive_mb, ulong, 0444);
+static DEFINE_MUTEX(fox_lock);
+static bool fox_claimed;
+
+/* Run before arm64_memblock_init, when an initrd VA is not yet usable.
+ * Only map bounded chunks inside the DT-provided initrd, read-only.
+ * The length test is a cheap rejection, never the positive identifier. */
+static bool __init fox_match_at(phys_addr_t pa)
+{
+	static const u8 digest[SHA256_DIGEST_SIZE] = {
+		0xea,0x51,0xb3,0x74,0xdd,0x5e,0xfb,0x32,
+		0xdc,0x56,0x9e,0x78,0x40,0x51,0x13,0xbd,
+		0x9b,0x03,0x8c,0x7c,0x2a,0x0d,0x95,0xff,
+		0x5e,0xcc,0x9b,0xf9,0xb4,0xc3,0x43,0x3c
+	};
+	static const u8 prefix[] = { 2, 0x21, 0x4c, 0x18, 0x42, 0xfe, 0x3d, 0 };
+	struct sha256_state ctx;
+	u8 out[SHA256_DIGEST_SIZE];
+	unsigned long off, n;
+
+	sha256_init(&ctx);
+	for (off = 0; off < FOX_RD_BYTES; off += n) {
+		void *p;
+
+		n = min_t(unsigned long, SZ_64K, FOX_RD_BYTES - off);
+		p = early_memremap_ro(pa + off, n);
+		if (!p)
+			return false;
+		if (!off && memcmp(p, prefix, sizeof(prefix))) {
+			early_memunmap(p, n);
+			return false;
+		}
+		sha256_update(&ctx, p, n);
+		early_memunmap(p, n);
+	}
+	sha256_final(&ctx, out);
+	return !memcmp(out, digest, sizeof(out));
+}
+
+void __init fki_fox_identify(void)
+{
+	static const unsigned long offsets[] = {
+		0, VENDOR_RD_BYTES, GENERIC_RD_BYTES,
+		VENDOR_RD_BYTES + GENERIC_RD_BYTES,
+	};
+	const char *model;
+	unsigned int i;
+
+	if (!IS_ENABLED(CONFIG_BLK_DEV_INITRD) || !initial_boot_params)
+		return;
+	model = of_flat_dt_get_machine_name();
+	if (!model || strcmp(model, "Yudi based on Qualcomm Technologies, Inc SM8475") ||
+	    !of_flat_dt_is_compatible(of_get_flat_dt_root(), "qcom,cape-mtp"))
+		return;
+	if (!phys_initrd_start || phys_initrd_size < FOX_COMBINED ||
+	    phys_initrd_size > FOX_COMBINED + SZ_64K ||
+	    phys_initrd_start > PHYS_ADDR_MAX - phys_initrd_size ||
+	    !memblock_is_region_memory(phys_initrd_start, phys_initrd_size) ||
+	    !memblock_is_map_memory(phys_initrd_start)) {
+		pr_info("FKI_FOX1 early=unmatched size=%lu\n", phys_initrd_size);
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(offsets); ++i) {
+		if (!fox_match_at(phys_initrd_start + offsets[i]))
+			continue;
+		fox_rd_start = phys_initrd_start;
+		fox_rd_size = phys_initrd_size;
+		fox_matched = true;
+		pr_info("FKI_FOX1 early=matched size=%lu offset=%lu\n",
+			fox_rd_size, offsets[i]);
+		return;
+	}
+	pr_info("FKI_FOX1 early=unmatched digest\n");
+}
+
+/* Count only complete buddy pages. Also retain the original pre-percpu
+ * measurement so the two budget decisions can be compared on the device. */
+static u64 __init fox_free_bytes(bool pages)
+{
+	phys_addr_t start, end;
+	u64 i, free = 0;
+
+	for_each_free_mem_range(i, NUMA_NO_NODE, MEMBLOCK_NONE, &start, &end, NULL) {
+		if (pages) {
+			start = PAGE_ALIGN(start);
+			end = round_down(end, PAGE_SIZE);
+		}
+		if (end > start)
+			free += end - start;
+	}
+	return free;
+}
+
+void __init fki_fox_snapshot(void)
+{
+	if (fox_matched && FOX_TARGET_MIB)
+		pr_info("FKI_FOX1 bootmem_kib=%llu need_kib=%lu\n",
+			fox_free_bytes(false) >> 10,
+			(FOX_TARGET_MIB + FOX_HOST_MIB) * 1024);
+}
+
+/* init/initramfs.c returns the initrd after unpack. Only count whole
+ * pages of the pinned image still reserved, excluding bootconfig. Never
+ * allocate from these pages or count them in the immediate boot floor. */
+static unsigned long __init fox_initrd_credit(void)
+{
+	phys_addr_t start, end, lo, hi;
+	u64 i;
+
+	if (IS_ENABLED(CONFIG_INITRAMFS_FORCE) || IS_ENABLED(CONFIG_KEXEC_CORE) ||
+	    !initrd_start || initrd_end <= initrd_start ||
+	    __pa(initrd_start) != fox_rd_start ||
+	    initrd_end - initrd_start > fox_rd_size ||
+	    strstr(boot_command_line, "retain_initrd") ||
+	    strstr(boot_command_line, "keepinitrd"))
+		return 0;
+	lo = PAGE_ALIGN(fox_rd_start);
+	hi = round_down(fox_rd_start + (initrd_end - initrd_start), PAGE_SIZE);
+	if (hi <= lo || !memblock_is_region_memory(lo, hi - lo) ||
+	    !memblock_is_map_memory(lo))
+		return 0;
+	for_each_reserved_mem_range(i, &start, &end)
+		if (start <= lo && end >= hi)
+			return hi - lo;
+	return 0;
+}
+
+/* Last memblock decision before handing pages to the buddy allocator.
+ * Keep at least 5.375 GiB immediately and 5.5 GiB after initrd release.
+ * The runtime MemFree + CMA guard is independent of both checks. */
+void __init fki_fox_reserve(void)
+{
+	phys_addr_t base, bytes = FOX_TARGET_MIB * SZ_1M;
+	u64 free;
+	unsigned long credit;
+	const char *why;
+
+	if (!fox_matched || !bytes)
+		return;
+	why = "initrd";
+	if (phys_initrd_start != fox_rd_start || phys_initrd_size != fox_rd_size)
+		goto reject;
+	why = "legacy";
+	if (strstr(boot_command_line, "fki_mapped_carve=") ||
+	    strstr(boot_command_line, "fki.carve_") ||
+	    strstr(boot_command_line, "fki.reserve_mb=") ||
+	    strstr(boot_command_line, "mem="))
+		goto reject;
+	why = "sku";
+	if (memblock_phys_mem_size() < 14ULL * SZ_1G ||
+	    memblock_phys_mem_size() > 16ULL * SZ_1G)
+		goto reject;
+	free = fox_free_bytes(true);
+	credit = fox_initrd_credit();
+	pr_info("FKI_FOX1 before_buddy_kib=%llu initrd_credit_kib=%lu target_mib=%lu\n",
+		free >> 10, credit >> 10, FOX_TARGET_MIB);
+	why = "boot-floor";
+	if (free < bytes + 5504UL * SZ_1M)
+		goto reject;
+	why = "host-floor";
+	if (free + credit < bytes + FOX_HOST_MIB * SZ_1M)
+		goto reject;
+	why = "range";
+	base = memblock_find_in_range(4ULL * SZ_1G, MEMBLOCK_ALLOC_ACCESSIBLE,
+				      bytes, SZ_2M);
+	if (!base || !memblock_is_region_memory(base, bytes) ||
+	    !memblock_is_map_memory(base) || memblock_is_region_reserved(base, bytes))
+		goto reject;
+	why = "memblock";
+	if (memblock_reserve(base, bytes))
+		goto reject;
+	fox_base = base;
+	exclusive_mb = FOX_TARGET_MIB;
+	pr_info("FKI_FOX1 reserved_mib=%lu free_before_mib=%llu\n",
+		exclusive_mb, free >> 20);
+	return;
+reject:
+	pr_warn("FKI_FOX1 reserved_mib=0 reason=%s\n", why);
+}
+
+/* A session owns the whole pool or none. Do not consume the pool on a
+ * legacy request, lend it to Linux, or recycle before module teardown. */
+int fki_fox_claim(unsigned long size, struct fki_region *r)
+{
+	unsigned long off;
+	void *va;
+
+	if (!r || !exclusive_mb || size != exclusive_mb * SZ_1M)
+		return -ENODEV;
+	mutex_lock(&fox_lock);
+	if (fox_claimed) {
+		mutex_unlock(&fox_lock);
+		return -EBUSY;
+	}
+	fox_claimed = true;
+	mutex_unlock(&fox_lock);
+	va = phys_to_virt(fox_base);
+	for (off = 0; off < size; off += SZ_2M) {
+		memset(va + off, 0, SZ_2M);
+		cond_resched();
+	}
+	r->va = va;
+	r->pa = fox_base;
+	r->size = size;
+	r->handle = &fox_claimed;
+	return 0;
+}
+EXPORT_SYMBOL(fki_fox_claim);
+
+static void fki_fox_release(struct fki_region *r)
+{
+	mutex_lock(&fox_lock);
+	if (!WARN_ON_ONCE(!fox_claimed || r->pa != fox_base ||
+			  r->size != exclusive_mb * SZ_1M ||
+			  r->va != phys_to_virt(fox_base))) {
+		memset(r, 0, sizeof(*r));
+		fox_claimed = false;
+	}
+	mutex_unlock(&fox_lock);
+}
