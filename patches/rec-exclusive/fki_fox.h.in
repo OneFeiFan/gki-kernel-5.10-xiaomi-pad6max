@@ -145,6 +145,14 @@ static unsigned long __init fox_initrd_credit(void)
 	return 0;
 }
 
+static bool __init fox_legacy(void)
+{
+	return strstr(boot_command_line, "fki_mapped_carve=") ||
+	       strstr(boot_command_line, "fki.carve_") ||
+	       strstr(boot_command_line, "fki.reserve_mb=") ||
+	       strstr(boot_command_line, "mem=");
+}
+
 /* Last memblock decision before handing pages to the buddy allocator.
  * Keep at least 5.375 GiB immediately and 5.5 GiB after initrd release.
  * The runtime MemFree + CMA guard is independent of both checks. */
@@ -157,14 +165,16 @@ void __init fki_fox_reserve(void)
 
 	if (!fox_matched || !bytes)
 		return;
+	if (exclusive_mb) {
+		pr_info("FKI_FOX1 reserved_mib=%lu free_after_mib=%llu initrd_credit_mib=%lu\n",
+			exclusive_mb, fox_free_bytes(true) >> 20, fox_initrd_credit() >> 20);
+		return;
+	}
 	why = "initrd";
 	if (phys_initrd_start != fox_rd_start || phys_initrd_size != fox_rd_size)
 		goto reject;
 	why = "legacy";
-	if (strstr(boot_command_line, "fki_mapped_carve=") ||
-	    strstr(boot_command_line, "fki.carve_") ||
-	    strstr(boot_command_line, "fki.reserve_mb=") ||
-	    strstr(boot_command_line, "mem="))
+	if (fox_legacy())
 		goto reject;
 	why = "sku";
 	if (memblock_phys_mem_size() < 14ULL * SZ_1G ||

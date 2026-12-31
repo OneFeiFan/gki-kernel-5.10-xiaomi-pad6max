@@ -1,0 +1,114 @@
+
+/*
+ * Lean host: "12608+" in build.sh.
+ *
+ * The pool is taken as soon as the fixed regions are known, before Linux sizes
+ * anything by the memory of the whole tablet. It gets what is left after
+ * FOX_LEAN_HOST_MIB, in whole memory sections, and never less than the target.
+ * If that does not fit, the later path tries the target alone, as before.
+ */
+#define FOX_LEAN_HOST_MIB 1888UL	/* free here; ordinary memory of the host */
+#define FOX_LEAN_MAX_MIB 14336UL
+#define FOX_SECTION (1ULL << SECTION_SIZE_BITS)
+
+static bool fox_lean __initdata;	/* this path made the reservation */
+
+/*
+ * Only shrink selected reusable DMA regions on a matched recovery boot.
+ * Keep mem_dump_region at its DT size: msm_mem_dump allocates over 41 MiB
+ * at probe time and CNSS needs its dump table even for normal Wi-Fi startup.
+ * The default CMA, Wi-Fi, decryption and audio regions also keep their size.
+ */
+phys_addr_t __init fki_fox_cma(const char *name, phys_addr_t size)
+{
+	static const struct { const char *name; u32 keep; } idle[] __initconst = {
+		{ "non_secure_display_region", SZ_32M },
+		{ "secure_display_region", SZ_4M },
+		{ "va_md_mem_region", SZ_4M },
+		{ "demura_heap_region", SZ_4M },
+		{ "user_contig_region", SZ_4M },
+		{ "sp_region", SZ_4M },
+	};
+	size_t len = strchrnul(name, '@') - name;
+	phys_addr_t kept = size;
+	unsigned int i;
+
+	if (!fox_matched)
+		return size;
+	for (i = 0; i < ARRAY_SIZE(idle); i++)
+		if (strlen(idle[i].name) == len && !memcmp(name, idle[i].name, len))
+			kept = min_t(phys_addr_t, size, idle[i].keep);
+	pr_info("FKI_FOX1 cma=%s kib=%llu kept_kib=%llu\n", name, size >> 10, kept >> 10);
+	return kept;
+}
+
+/* The largest run of whole sections above 4 GiB. */
+static u64 __init fox_lean_run(phys_addr_t *base)
+{
+	phys_addr_t start, end;
+	u64 i, best = 0;
+
+	for_each_free_mem_range(i, NUMA_NO_NODE, MEMBLOCK_NONE, &start, &end, NULL) {
+		start = round_up(max_t(phys_addr_t, start, 4ULL * SZ_1G), FOX_SECTION);
+		end = round_down(end, FOX_SECTION);
+		if (end > start && end - start > best && memblock_is_map_memory(start)) {
+			best = end - start;
+			*base = start;
+		}
+	}
+	return best;
+}
+
+void __init fki_fox_early(void)
+{
+	static char __initdata bounce[] = "swiotlb=4096";	/* 8 MiB, not 64 */
+	u64 free, run, bytes;
+	phys_addr_t base = 0;
+
+	if (!fox_matched || fox_legacy() || phys_initrd_start != fox_rd_start ||
+	    phys_initrd_size != fox_rd_size ||
+	    memblock_phys_mem_size() < 14ULL * SZ_1G || memblock_phys_mem_size() > 16ULL * SZ_1G)
+		return;
+	free = fox_free_bytes(false);
+	run = fox_lean_run(&base);
+	bytes = free > FOX_LEAN_HOST_MIB * SZ_1M ? free - FOX_LEAN_HOST_MIB * SZ_1M : 0;
+	bytes = min3(round_down(bytes, FOX_SECTION), run, FOX_LEAN_MAX_MIB * SZ_1M);
+	pr_info("FKI_FOX1 lean free_mib=%llu run_mib=%llu at=%pa pool_mib=%llu\n",
+		free >> 20, run >> 20, &base, bytes >> 20);
+	/* The target is not a whole number of sections. */
+	if (bytes < round_up(FOX_TARGET_MIB * SZ_1M, FOX_SECTION) || memblock_reserve(base, bytes))
+		return;
+	fox_base = base;
+	exclusive_mb = bytes >> 20;
+	fox_lean = true;
+	if (!strstr(boot_command_line, "swiotlb="))
+		parse_early_options(bounce);
+}
+
+bool __init fki_fox_pool(phys_addr_t *start, phys_addr_t *end)
+{
+	*start = fox_base;
+	*end = fox_base + exclusive_mb * SZ_1M;
+	return fox_lean;
+}
+
+/*
+ * Linux keeps 64 bytes about each page, 197 MiB for this pool, and all of them
+ * say the same: reserved, one reference, not mapped, this zone. One block of
+ * them serves every section. The address of an entry still tells its page. What
+ * users of a page add to a count they take away again, whichever page of the
+ * pool it was. Entries of the pool never go to the allocator: it is reserved
+ * for good.
+ */
+void * __init fki_fox_vmemmap(unsigned long start, unsigned long end, int node)
+{
+	static void *shared __initdata;
+	phys_addr_t lo = page_to_phys((struct page *)start), hi = page_to_phys((struct page *)end);
+
+	if (!fox_lean || end - start != PMD_SIZE || lo < fox_base ||
+	    hi > fox_base + exclusive_mb * SZ_1M)
+		return NULL;
+	if (!shared)
+		shared = memblock_alloc_node(PMD_SIZE, PMD_SIZE, node);
+	return shared;
+}

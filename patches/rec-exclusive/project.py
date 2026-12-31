@@ -7,7 +7,9 @@ import sys, subprocess
 here = Path(__file__).resolve().parent
 repo = here.parents[1]
 root = Path(sys.argv[1]).resolve(strict=True)
-amount = int(sys.argv[2])
+# "12608+": that much, or as much more as a lean host leaves.
+lean = sys.argv[2] == '12608+'
+amount = int(sys.argv[2].rstrip('+') if lean else sys.argv[2])
 if amount not in (0, 8192, 8448, 8704, 8960, 9216, 9472, 9728, 9984, 10240, 12608):
     raise ValueError('unsupported exclusive size')
 tree = '509b5da331751eb8011e78de4034c5aadc310d9b'
@@ -40,6 +42,12 @@ void __init fki_fox_snapshot(void);
 void __init fki_fox_reserve(void);'''
 if compact:
     declarations += '\nbool __init fki_fox_vfs(void);'
+if lean:
+    declarations += '''
+void __init fki_fox_early(void);
+phys_addr_t __init fki_fox_cma(const char *name, phys_addr_t size);
+bool __init fki_fox_pool(phys_addr_t *start, phys_addr_t *end);
+void * __init fki_fox_vmemmap(unsigned long start, unsigned long end, int node);'''
 edit('include/linux/fki-boot.h', (('#ifdef CONFIG_FKI', '\n\n#endif'), declarations+'\n#endif'))
 edit('arch/arm64/kernel/setup.c', ('#include <linux/of_fdt.h>', '''#include <linux/of_fdt.h>
 #include <linux/fki-boot.h>'''), ('\tarm64_memblock_init();', '''#ifdef CONFIG_FKI
@@ -56,7 +64,11 @@ def before(line):
     return ('\t'+line, '#ifdef CONFIG_FKI\n\tfki_fox_reserve();\n#endif\n\t'+line)
 if compact:
     # Decide before VFS hash sizing. No hash changes if reservation fails.
-    edit('arch/arm64/mm/init.c', decl, snapshot)
+    early = [('\tearly_init_fdt_scan_reserved_mem();', '''\tearly_init_fdt_scan_reserved_mem();
+#ifdef CONFIG_FKI
+\tfki_fox_early();
+#endif''')] if lean else []
+    edit('arch/arm64/mm/init.c', decl, snapshot, *early)
     edit('init/main.c', ('#include <linux/init.h>',
                         '#include <linux/init.h>\n#include <linux/fki-boot.h>'),
          before('vfs_caches_init_early();'))
@@ -72,6 +84,49 @@ if compact:
              (anchor, anchor[:-len(line)]+hook+line))
 else:
     edit('arch/arm64/mm/init.c', decl, snapshot, before('memblock_free_all();'))
+if lean:
+    # Both take effect only for the pool of an early reservation.
+    edit('arch/arm64/mm/mmu.c', ('#include <linux/ioport.h>', '#include <linux/ioport.h>\n#include <linux/fki-boot.h>'),
+         ('''\tfor_each_mem_range(i, &start, &end) {
+\t\tif (start >= end)
+\t\t\tbreak;
+''', '''\tfor_each_mem_range(i, &start, &end) {
+\t\tphys_addr_t pool, stop;
+
+\t\tif (start >= end)
+\t\t\tbreak;
+\t\t/* Its protection never changes page by page, so use large blocks. */
+\t\tif (IS_ENABLED(CONFIG_FKI) && fki_fox_pool(&pool, &stop) &&
+\t\t    pool >= start && stop <= end) {
+\t\t\tif (pool > start)
+\t\t\t\t__map_memblock(pgdp, start, pool, pgprot_tagged(PAGE_KERNEL), flags);
+\t\t\t__map_memblock(pgdp, pool, stop, pgprot_tagged(PAGE_KERNEL), 0);
+\t\t\tstart = stop;
+\t\t\tif (start >= end)
+\t\t\t\tcontinue;
+\t\t}
+'''),
+         # __ref: only called while SYSTEM_BOOTING. The second definition is ours.
+         ('''#else	/* !ARM64_SWAPPER_USES_SECTION_MAPS */
+int __meminit vmemmap_populate(''', '''#else	/* !ARM64_SWAPPER_USES_SECTION_MAPS */
+int __ref vmemmap_populate('''),
+         ('''\t\t\tvoid *p = NULL;
+
+\t\t\tp = vmemmap_alloc_block_buf(PMD_SIZE, node, altmap);
+''', '''\t\t\tvoid *p = NULL;
+
+\t\t\tif (IS_ENABLED(CONFIG_FKI) && system_state == SYSTEM_BOOTING && !altmap)
+\t\t\t\tp = fki_fox_vmemmap(addr, next, node);
+\t\t\tif (!p)
+\t\t\t\tp = vmemmap_alloc_block_buf(PMD_SIZE, node, altmap);
+'''))
+    edit('drivers/of/of_reserved_mem.c', ('#include <linux/of_reserved_mem.h>', '#include <linux/of_reserved_mem.h>\n#include <linux/fki-boot.h>'),
+         ('''\t\talign = max(align, (phys_addr_t)PAGE_SIZE << order);
+''', '''\t\talign = max(align, (phys_addr_t)PAGE_SIZE << order);
+#ifdef CONFIG_FKI
+\t\tsize = fki_fox_cma(uname, size);
+#endif
+'''))
 edit('include/linux/fki.h', ('void fki_contig_free(struct fki_region *r);', '''void fki_contig_free(struct fki_region *r);
 int fki_fox_claim(unsigned long size, struct fki_region *r);'''))
 edit('android/abi_gki_aarch64_fki', ('  fki_contig_free\n','  fki_contig_free\n  fki_fox_claim\n'))
@@ -119,5 +174,8 @@ bool __init fki_fox_vfs(void)
 	return exclusive_mb == FOX_TARGET_MIB;
 }
 '''
+    if lean:
+        code = code.replace('return exclusive_mb == FOX_TARGET_MIB;', 'return exclusive_mb >= FOX_TARGET_MIB;')
+        code += (here/'fki_lean.h.in').read_text()
     f.write(code)
-print('FKI_FOX_PROJECT target_mib='+str(amount))
+print('FKI_FOX_PROJECT target_mib='+sys.argv[2])

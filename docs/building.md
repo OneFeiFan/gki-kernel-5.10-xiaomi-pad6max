@@ -40,4 +40,27 @@ JOBS=12 bash "$GKI/patches/rec-exclusive/build.sh" "$W/kernel" 12608 "$W/recover
 
 省略第三个参数时使用模板中的原版指纹。传入镜像时，输出目录的 `fox-ramdisk` 记录其内存盘指纹，供主仓的 `replay.py` 和 `pair.py --selector` 核对。
 
-选择页版在 16 GiB yudi 上实测，`recovery_a 55739d3c`、`boot_a 6d102e83` 和 `kit-251d6ab3363b6f83` 配套，成功预留并领取 12,608 MiB。回退时同时恢复原版镜像、内核和桌面包。
+固定容量选择页版在 16 GiB yudi 上实测，`recovery_a 55739d3c`、`boot_a 6d102e83` 和 `kit-251d6ab3363b6f83` 配套，成功预留并领取 12,608 MiB。只有切回早期临时菜单时才需要换回原版恢复镜像及其配套内核和桌面包。
+
+### 精简宿主
+
+容量写作 `12608+` 时，内核在设备树保留区和 CMA 确定后提前选择连续段。扩容池按 128 MiB 对齐，最小为 12,672 MiB。
+
+~~~sh
+JOBS=12 bash "$GKI/patches/rec-exclusive/build.sh" "$W/kernel" 12608+ "$W/recovery-choice.img"
+~~~
+
+| 改动 | 节省 |
+| --- | --- |
+| 池内所有页共用一份 2 MiB 的 `struct page`，见 `fki_fox_vmemmap()` | 约 195 MiB |
+| 池的线性映射改用大块，不再逐页建表 | 约 25 MiB |
+| `swiotlb` 由 64 MiB 减为 8 MiB | 56 MiB |
+| 缩小面板校正、显示等部分 CMA 区。保留 `mem_dump_region`、Wi-Fi、解密、音频及未列出的区域 | 16 GiB yudi 的 CMA 总量由 1,096 MiB 降到 280 MiB，减少 816 MiB 专用预留，不能直接折算为池增量 |
+
+放不下 12,672 MiB 时退回原来的预留方式。仅对识别出的橙狐生效，不带 `+` 的构建与普通 Android 启动不变。
+
+原补丁记录了 2026-12-31 在 QEMU 中用 16 GiB 内存、相近的专用区和固件占用对比。原方式的池为 12,608 MiB，宿主 MemTotal 减 CMA 为 1,778 MiB，MemTotal 2,874 MiB，平板实测为 2,919 MiB。精简方式为 13,056 MiB 和 1,862 MiB。共用的 `struct page` 用 `vm_insert_page`、`pin_user_pages`、`dma_map_sg` 在 64 个分区的 4,096 页上由三个进程并发使用，内容、地址和引用计数正确，内核无告警。该轮虚拟机未清零或交付整个池。
+
+2027-01-01 实机首轮将 `mem_dump_region` 从 48 MiB 缩到 4 MiB，`msm_mem_dump` 在初始化时申请约 41 MiB 失败（-12），随后 CNSS 四次无法建立转储表（-22）。保留该区的设备树原值。用 `dmesg | grep FKI_FOX1` 核对 `cma=mem_dump_region kib=49152 kept_kib=49152`，同时确认 CNSS 探测成功。
+
+修正版 `boot_a ca17d858` 配 `recovery_a 55739d3c` 及 `kit-a04be911459f16a0` 实测通过上述检查。XNU 连续领取 13,184 MiB，CNSS 探测和校准成功，`wlan0` 已创建。回退到 12,608 MiB 时使用同一恢复镜像，成对恢复 `boot_a 6d102e83` 和 `kit-251d6ab3363b6f83`。
