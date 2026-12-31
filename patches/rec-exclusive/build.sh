@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 umask 077
-[[ $# == 2 ]] || { echo "usage: $0 NEW_OUTPUT MIB"; exit 2; }
+[[ $# == 2 || $# == 3 ]] || { echo "usage: $0 NEW_OUTPUT MIB [RECOVERY.img]"; exit 2; }
 here=$(dirname "$(realpath -e "$0")")
 repo=$(realpath -e "$here/../..")
 w=$(realpath -m "$1")
+fox=()
+[[ $# == 2 ]] || fox=("$(realpath -e "$3")")
 [[ -n $1 && ! -e $w && ! -L $1 && $w != *' '* && $w/ != "$repo/"* ]]
 ack=$(realpath -e "${ACK_ROOT:-$repo/../kernel-sources/ack-5.10}")
 jobs=${JOBS:-12}
 [[ $jobs =~ ^[1-9][0-9]*$ ]]
 ACK_ROOT="$ack" bash "$repo/tools/prepare-build.sh" fki "$w/src"
-python3 -IB "$here/project.py" "$w/src" "$2"
+python3 -IB "$here/project.py" "$w/src" "$2" "${fox[@]}"
 mkdir "$w/out"
 cd "$w"
 src=$w/src
@@ -29,4 +31,5 @@ grep -aq 'FKI_FOX1 early=' out/dist/Image
 grep -w fki_fox_claim out/common/Module.symvers
 sha256sum out/dist/{Image,vmlinux.symvers,vmlinux} out/common/{.config,Module.symvers} >kernel.sha256
 printf '%s\n' "$2" > exclusive-mib
+[[ ${#fox[@]} == 0 ]] || python3 -IB "$here/fox.py" "${fox[0]}" > fox-ramdisk
 cat kernel.sha256

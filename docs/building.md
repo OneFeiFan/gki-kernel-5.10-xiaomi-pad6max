@@ -28,4 +28,16 @@ JOBS=12 bash "$MAC/tools/reproduce/host/display-modules.sh" --exclusive "$W/kern
 
 [构建入口](../patches/rec-exclusive/build.sh)先导出同一份固定源码，再用 [project.py](../patches/rec-exclusive/project.py) 和 [fki_fox.h.in](../patches/rec-exclusive/fki_fox.h.in) 修改本次导出。默认源码树和 FIT 回执保持原样。只有机型、内存盘指纹和宿主余量均满足条件时才预留。普通 Android 启动不预留。旧固定划分、FKI 的 CMA 预留及旧共享设备已从独占构建移除。匹配的模块通过新增的 `fki_fox_claim` 领取整段，用 `fki_contig_free` 释放持有权。
 
-本次内核输出的摘要在 `$W/kernel/kernel.sha256`。构建路径会影响配置与内核标识。实机记录对应内核 build ID `d2a4365189e05ba839f122a5925db496b7c01767`、boot_a `2ec1b2c8a115` 和 `kit-86d8a69be0c0ff6e`。按主仓 `tools/boot-menu/memory/exclusive/README.md` 配对启动镜像、模块及桌面包。独占构建与普通构建各自使用配套的启动包，回退也要成对进行。
+本次内核输出的摘要在 `$W/kernel/kernel.sha256`。构建路径会影响配置与内核标识。原版橙狐的首轮实机记录对应内核 build ID `d2a4365189e05ba839f122a5925db496b7c01767`、boot_a `2ec1b2c8a115` 和 `kit-86d8a69be0c0ff6e`。按主仓 `tools/boot-menu/memory/exclusive/README.md` 配对启动镜像、模块及桌面包。独占构建与普通构建各自使用配套的启动包，回退也要成对进行。
+
+### 更换恢复镜像
+
+独占预留只在识别出特定的恢复镜像时启用。镜像改变后，把它作为第三个参数传入，由 [fox.py](../patches/rec-exclusive/fox.py) 读取内存盘长度、摘要和开头字节。
+
+~~~sh
+JOBS=12 bash "$GKI/patches/rec-exclusive/build.sh" "$W/kernel" 12608 "$W/recovery-choice.img"
+~~~
+
+省略第三个参数时使用模板中的原版指纹。传入镜像时，输出目录的 `fox-ramdisk` 记录其内存盘指纹，供主仓的 `replay.py` 和 `pair.py --selector` 核对。
+
+选择页版在 16 GiB yudi 上实测，`recovery_a 55739d3c`、`boot_a 6d102e83` 和 `kit-251d6ab3363b6f83` 配套，成功预留并领取 12,608 MiB。回退时同时恢复原版镜像、内核和桌面包。

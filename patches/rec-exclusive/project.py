@@ -104,6 +104,10 @@ edit('drivers/fki/fki_main.c',
 edit('drivers/fki/fki_fill.h', ('|| carve_mb || reserve_mb)', '|| exclusive_mb)'))
 with (root/'common/drivers/fki/fki_fox.h').open('x') as f:
     code = (here/'fki_fox.h.in').read_text().replace('@MIB@',str(amount))
+    if len(sys.argv) > 3:
+        # Another recovery image than the one the template names.
+        import runpy
+        code = runpy.run_path(str(here/'fox.py'))['apply'](code, sys.argv[3])
     if compact:
         code = code.replace('#define FOX_HOST_MIB 5632UL','#define FOX_HOST_MIB 1744UL')
         code = code.replace('5504UL * SZ_1M','1680UL * SZ_1M')
