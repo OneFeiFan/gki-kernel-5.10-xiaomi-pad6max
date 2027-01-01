@@ -2,14 +2,24 @@
 /*
  * Lean host: "12608+" in build.sh.
  *
- * The pool is taken as soon as the fixed regions are known, before Linux sizes
- * anything by the memory of the whole tablet. It gets what is left after
- * FOX_LEAN_HOST_MIB, in whole memory sections, and never less than the target.
- * If that does not fit, the later path tries the target alone, as before.
+ * Linux needs about the same whatever the tablet holds and whatever macOS does:
+ * 1.26 GiB in use from an idle desktop to WebGL beside 4K video, 37 MiB apart.
+ * So its share is what is fixed, FOX_LEAN_LINUX_MIB of MemTotal, and the guest
+ * gets the rest. That is taken as soon as the fixed regions are known, before
+ * Linux sizes anything by the memory of the whole tablet, in whole memory
+ * sections and in as many pieces as the banks of the tablet make necessary.
+ * If the target does not fit, the later path tries it alone, as before.
  */
-#define FOX_LEAN_HOST_MIB 1888UL	/* free here; ordinary memory of the host */
-#define FOX_LEAN_MAX_MIB 14336UL
+#define FOX_LEAN_LINUX_MIB @LINUX@UL
+/* MemTotal is this much more than what is free here beside the pool: the CMA
+ * areas and the ramdisk come back, page tables and hashes go. 13184 MiB left
+ * 2238 free and gave 2573. */
+#define FOX_LEAN_BACK_MIB 335UL
+#define FOX_LEAN_MAX_MIB 15360UL
 #define FOX_SECTION (1ULL << SECTION_SIZE_BITS)
+#define FOX_RUNS 4
+/* The lowest piece holds the image and the first tables of the guest. */
+#define FOX_RUN_LEAST (4 * FOX_SECTION)
 
 static bool fox_lean __initdata;	/* this path made the reservation */
 
@@ -42,54 +52,93 @@ phys_addr_t __init fki_fox_cma(const char *name, phys_addr_t size)
 	return kept;
 }
 
-/* The largest run of whole sections above 4 GiB. */
-static u64 __init fox_lean_run(phys_addr_t *base)
+/* Whole sections above 4 GiB, largest first. Below, Linux keeps its memory for
+ * devices with 32 bit addresses. */
+static unsigned int __init fox_lean_runs(struct fox_run *run)
 {
 	phys_addr_t start, end;
-	u64 i, best = 0;
+	unsigned int n = 0, k;
+	u64 i;
 
 	for_each_free_mem_range(i, NUMA_NO_NODE, MEMBLOCK_NONE, &start, &end, NULL) {
 		start = round_up(max_t(phys_addr_t, start, 4ULL * SZ_1G), FOX_SECTION);
 		end = round_down(end, FOX_SECTION);
-		if (end > start && end - start > best && memblock_is_map_memory(start)) {
-			best = end - start;
-			*base = start;
-		}
+		if (end <= start || end - start < FOX_RUN_LEAST || !memblock_is_map_memory(start))
+			continue;
+		for (k = n; k && run[k - 1].size < end - start; k--)
+			if (k < FOX_RUNS)
+				run[k] = run[k - 1];
+		if (k == FOX_RUNS)
+			continue;
+		run[k] = (struct fox_run){ start, end - start };
+		n = min_t(unsigned int, n + 1, FOX_RUNS);
 	}
-	return best;
+	return n;
 }
 
 void __init fki_fox_early(void)
 {
 	static char __initdata bounce[] = "swiotlb=4096";	/* 8 MiB, not 64 */
-	u64 free, run, bytes;
-	phys_addr_t base = 0;
+	struct fox_run found[FOX_RUNS];
+	u64 free, want, total = 0;
+	unsigned int i, k, n;
 
 	if (!fox_matched || fox_legacy() || phys_initrd_start != fox_rd_start ||
-	    phys_initrd_size != fox_rd_size ||
-	    memblock_phys_mem_size() < 14ULL * SZ_1G || memblock_phys_mem_size() > 16ULL * SZ_1G)
+	    phys_initrd_size != fox_rd_size)
 		return;
 	free = fox_free_bytes(false);
-	run = fox_lean_run(&base);
-	bytes = free > FOX_LEAN_HOST_MIB * SZ_1M ? free - FOX_LEAN_HOST_MIB * SZ_1M : 0;
-	bytes = min3(round_down(bytes, FOX_SECTION), run, FOX_LEAN_MAX_MIB * SZ_1M);
-	pr_info("FKI_FOX1 lean free_mib=%llu run_mib=%llu at=%pa pool_mib=%llu\n",
-		free >> 20, run >> 20, &base, bytes >> 20);
+	want = FOX_LEAN_LINUX_MIB * SZ_1M > FOX_LEAN_BACK_MIB * SZ_1M ?
+		(FOX_LEAN_LINUX_MIB - FOX_LEAN_BACK_MIB) * SZ_1M : 0;
+	want = free > want ? min(free - want, FOX_LEAN_MAX_MIB * SZ_1M) : 0;
+	n = fox_lean_runs(found);
+	for (i = 0; i < n && total < want; i++) {
+		u64 left = round_down(want - total, FOX_SECTION);
+
+		pr_info("FKI_FOX1 lean run=%u at=%pa mib=%llu\n", i, &found[i].base, found[i].size >> 20);
+		if (left < FOX_RUN_LEAST)
+			break;
+		found[i].size = min(found[i].size, left);
+		total += found[i].size;
+	}
+	n = i;
+	pr_info("FKI_FOX1 lean free_mib=%llu linux_mib=%lu want_mib=%llu runs=%u pool_mib=%llu\n",
+		free >> 20, FOX_LEAN_LINUX_MIB, want >> 20, n, total >> 20);
 	/* The target is not a whole number of sections. */
-	if (bytes < round_up(FOX_TARGET_MIB * SZ_1M, FOX_SECTION) || memblock_reserve(base, bytes))
+	if (total < round_up(FOX_TARGET_MIB * SZ_1M, FOX_SECTION))
 		return;
-	fox_base = base;
-	exclusive_mb = bytes >> 20;
+	/* By address from here on, as the guest sees them. */
+	for (i = 0; i < n; i++) {
+		for (k = i; k && fox_run[k - 1].base > found[i].base; k--)
+			fox_run[k] = fox_run[k - 1];
+		fox_run[k] = found[i];
+	}
+	for (i = 0; i < n; i++) {
+		if (memblock_reserve(fox_run[i].base, fox_run[i].size)) {
+			while (i--)
+				memblock_free(fox_run[i].base, fox_run[i].size);
+			return;
+		}
+		exclusive_runs[i] = fox_run[i].size >> 20;
+	}
+	fox_runs = n;
+	exclusive_mb = total >> 20;
 	fox_lean = true;
 	if (!strstr(boot_command_line, "swiotlb="))
 		parse_early_options(bounce);
 }
 
-bool __init fki_fox_pool(phys_addr_t *start, phys_addr_t *end)
+/* The piece that [start, end) contains or is part of, for the linear map. */
+bool __init fki_fox_pool(phys_addr_t from, phys_addr_t to, phys_addr_t *start, phys_addr_t *end)
 {
-	*start = fox_base;
-	*end = fox_base + exclusive_mb * SZ_1M;
-	return fox_lean;
+	unsigned int i;
+
+	for (i = 0; fox_lean && i < fox_runs; i++)
+		if (fox_run[i].base >= from && fox_run[i].base + fox_run[i].size <= to) {
+			*start = fox_run[i].base;
+			*end = fox_run[i].base + fox_run[i].size;
+			return true;
+		}
+	return false;
 }
 
 /*
@@ -105,8 +154,14 @@ void * __init fki_fox_vmemmap(unsigned long start, unsigned long end, int node)
 	static void *shared __initdata;
 	phys_addr_t lo = page_to_phys((struct page *)start), hi = page_to_phys((struct page *)end);
 
-	if (!fox_lean || end - start != PMD_SIZE || lo < fox_base ||
-	    hi > fox_base + exclusive_mb * SZ_1M)
+	unsigned int i;
+
+	if (!fox_lean || end - start != PMD_SIZE)
+		return NULL;
+	for (i = 0; i < fox_runs; i++)
+		if (lo >= fox_run[i].base && hi <= fox_run[i].base + fox_run[i].size)
+			break;
+	if (i == fox_runs)
 		return NULL;
 	if (!shared)
 		shared = memblock_alloc_node(PMD_SIZE, PMD_SIZE, node);

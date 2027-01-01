@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 umask 077
-[[ $# == 2 || $# == 3 ]] || { echo "usage: $0 NEW_OUTPUT MIB|12608+ [RECOVERY.img]"; exit 2; }
+[[ $# == 2 || $# == 3 ]] || { echo "usage: $0 NEW_OUTPUT MIB|12608+[LINUX_MIB] [RECOVERY.img]"; exit 2; }
 here=$(dirname "$(realpath -e "$0")")
 repo=$(realpath -e "$here/../..")
 w=$(realpath -m "$1")
@@ -30,10 +30,11 @@ nice -n 12 bwrap --ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin 
 grep -aq 'FKI_FOX1 early=' out/dist/Image
 grep -w fki_fox_claim out/common/Module.symvers
 sha256sum out/dist/{Image,vmlinux.symvers,vmlinux} out/common/{.config,Module.symvers} >kernel.sha256
-printf '%s\n' "${2%+}" > exclusive-mib
-if [[ $2 == *+ ]]; then
+printf '%s\n' "${2%%+*}" > exclusive-mib
+if [[ $2 == *+* ]]; then
     grep -aq 'FKI_FOX1 lean free_mib=' out/dist/Image
-    : > exclusive-lean
+    linux=${2#*+}
+    printf '%s\n' "${linux:-2048}" > exclusive-lean
 fi
 [[ ${#fox[@]} == 0 ]] || python3 -IB "$here/fox.py" "${fox[0]}" > fox-ramdisk
 cat kernel.sha256

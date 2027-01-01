@@ -63,4 +63,20 @@ JOBS=12 bash "$GKI/patches/rec-exclusive/build.sh" "$W/kernel" 12608+ "$W/recove
 
 2027-01-01 实机首轮将 `mem_dump_region` 从 48 MiB 缩到 4 MiB，`msm_mem_dump` 在初始化时申请约 41 MiB 失败（-12），随后 CNSS 四次无法建立转储表（-22）。保留该区的设备树原值。用 `dmesg | grep FKI_FOX1` 核对 `cma=mem_dump_region kib=49152 kept_kib=49152`，同时确认 CNSS 探测成功。
 
-修正版 `boot_a ca17d858` 配 `recovery_a 55739d3c` 及 `kit-a04be911459f16a0` 实测通过上述检查。XNU 连续领取 13,184 MiB，CNSS 探测和校准成功，`wlan0` 已创建。回退到 12,608 MiB 时使用同一恢复镜像，成对恢复 `boot_a 6d102e83` 和 `kit-251d6ab3363b6f83`。
+修正版 `boot_a ca17d858` 配 `recovery_a 55739d3c` 及 `kit-a04be911459f16a0` 实测通过上述检查。XNU 连续领取 13,184 MiB，CNSS 探测和校准成功，`wlan0` 已创建。早期 12,608 MiB 配对 `boot_a 6d102e83` 与 `kit-251d6ab3363b6f83` 已退役。
+
+### 固定 Linux 的份额，池可以分段
+
+2027-01-01 的五阶段实机记录中，从空闲到网页与 4K 视频重叠，237 秒内 MemAvailable 在 1,287 至 1,323 MiB 之间，GPU 故障为零。宿主用量基本不随负载变化，因此改为固定 Linux 的 MemTotal，其余全部交给访客：
+
+~~~sh
+bash patches/rec-exclusive/build.sh "$W/kernel" 12608+2048 recovery.img    # Linux 留 2,048 MiB
+~~~
+
+`+` 后省略时为 2048，可取 1536 至 3072，须为 64 的倍数。内核收集 4 GiB 以上所有不小于 512 MiB 的连续段，按 128 MiB 对齐，从大到小取用，最多四段。`exclusive_mb` 为总量，`exclusive_runs` 按地址列出各段。`fki_fox_claim(0, ...)` 依次交出各段，单段时原调用方式不变。
+
+2027-01-01，16 GiB 实机使用 `12608+2048` 构建的 `boot_a 95e949c6`、`recovery_a 55739d3c` 与 `kit-1579ce06ba0c66a7`。橙狐下 `exclusive_runs=512,13184`，`exclusive_mb=13696`，宿主 `MemTotal=2119456 kB`。macOS 进入桌面，`hw.memsize=14361296896`，与 FKI 交付总量一致。普通 Android 路径仅做 QEMU 回放。回退须成对恢复 `boot_a ca17d858` 与 `kit-c7324aa32b3ab677`。
+
+**1,536 MiB 目前不可用。** 橙狐退出前另占约 250 MiB，启动阶段余量不足。
+
+在 QEMU 中用两段共 2,432 MiB、中间相隔 512 MiB 的池启动真实的托管 XNU。访客报告 2,432 MiB，写入并读回 2,700 MiB 内容全部正确，其中 648 MiB 经过压缩，随后正常停机并卸载模块。16 GiB 布局下两段池的共用 `struct page` 测试通过。该压缩读回用例仅在 QEMU 中运行。

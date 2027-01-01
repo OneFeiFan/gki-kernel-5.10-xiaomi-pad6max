@@ -16,11 +16,19 @@
 static bool fox_matched __initdata;
 static phys_addr_t fox_rd_start __initdata;
 static unsigned long fox_rd_size __initdata;
-static phys_addr_t fox_base __ro_after_init;
 static unsigned long exclusive_mb __ro_after_init;
 module_param(exclusive_mb, ulong, 0444);
 static DEFINE_MUTEX(fox_lock);
-static bool fox_claimed;
+/* The pool, by address: one piece, or several from a lean host. */
+struct fox_run {
+	phys_addr_t base;
+	u64 size;
+};
+static struct fox_run fox_run[4] __ro_after_init;
+static unsigned int fox_runs __ro_after_init;
+static unsigned long exclusive_runs[4] __ro_after_init;
+module_param_array(exclusive_runs, ulong, &fox_runs, 0444);
+static bool fox_claimed[4];
 
 /* Run before arm64_memblock_init, when an initrd VA is not yet usable.
  * Only map bounded chunks inside the DT-provided initrd, read-only.
@@ -199,7 +207,9 @@ void __init fki_fox_reserve(void)
 	why = "memblock";
 	if (memblock_reserve(base, bytes))
 		goto reject;
-	fox_base = base;
+	fox_run[0] = (struct fox_run){ base, bytes };
+	exclusive_runs[0] = FOX_TARGET_MIB;
+	fox_runs = 1;
 	exclusive_mb = FOX_TARGET_MIB;
 	pr_info("FKI_FOX1 reserved_mib=%lu free_before_mib=%llu\n",
 		exclusive_mb, free >> 20);
@@ -208,43 +218,55 @@ reject:
 	pr_warn("FKI_FOX1 reserved_mib=0 reason=%s\n", why);
 }
 
-/* A session owns the whole pool or none. Do not consume the pool on a
- * legacy request, lend it to Linux, or recycle before module teardown. */
+/*
+ * A session owns the whole pool or none of it. Asked for its size, a pool in
+ * one piece is handed over. Size 0 hands over the next piece, by address, and
+ * -ENOENT says that there are no more. Do not consume the pool on a legacy
+ * request, lend it to Linux, or recycle it before module teardown.
+ */
 int fki_fox_claim(unsigned long size, struct fki_region *r)
 {
 	unsigned long off;
+	unsigned int i;
 	void *va;
 
-	if (!r || !exclusive_mb || size != exclusive_mb * SZ_1M)
+	if (!r || !exclusive_mb || (size && (fox_runs != 1 || size != exclusive_mb * SZ_1M)))
 		return -ENODEV;
 	mutex_lock(&fox_lock);
-	if (fox_claimed) {
-		mutex_unlock(&fox_lock);
-		return -EBUSY;
-	}
-	fox_claimed = true;
+	for (i = 0; i < fox_runs && fox_claimed[i]; i++)
+		;
+	if (i < fox_runs)
+		fox_claimed[i] = true;
 	mutex_unlock(&fox_lock);
-	va = phys_to_virt(fox_base);
-	for (off = 0; off < size; off += SZ_2M) {
+	if (i == fox_runs)
+		return size ? -EBUSY : -ENOENT;
+	va = phys_to_virt(fox_run[i].base);
+	for (off = 0; off < fox_run[i].size; off += SZ_2M) {
 		memset(va + off, 0, SZ_2M);
 		cond_resched();
 	}
 	r->va = va;
-	r->pa = fox_base;
-	r->size = size;
-	r->handle = &fox_claimed;
+	r->pa = fox_run[i].base;
+	r->size = fox_run[i].size;
+	r->handle = &fox_claimed[i];
 	return 0;
 }
 EXPORT_SYMBOL(fki_fox_claim);
 
+static bool fox_owns(const struct fki_region *r)
+{
+	return (bool *)r->handle >= fox_claimed && (bool *)r->handle < fox_claimed + ARRAY_SIZE(fox_claimed);
+}
+
 static void fki_fox_release(struct fki_region *r)
 {
+	unsigned int i = (bool *)r->handle - fox_claimed;
+
 	mutex_lock(&fox_lock);
-	if (!WARN_ON_ONCE(!fox_claimed || r->pa != fox_base ||
-			  r->size != exclusive_mb * SZ_1M ||
-			  r->va != phys_to_virt(fox_base))) {
+	if (!WARN_ON_ONCE(i >= fox_runs || !fox_claimed[i] || r->pa != fox_run[i].base ||
+			  r->size != fox_run[i].size || r->va != phys_to_virt(fox_run[i].base))) {
 		memset(r, 0, sizeof(*r));
-		fox_claimed = false;
+		fox_claimed[i] = false;
 	}
 	mutex_unlock(&fox_lock);
 }

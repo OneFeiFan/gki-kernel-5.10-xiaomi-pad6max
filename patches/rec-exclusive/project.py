@@ -8,8 +8,13 @@ here = Path(__file__).resolve().parent
 repo = here.parents[1]
 root = Path(sys.argv[1]).resolve(strict=True)
 # "12608+": that much, or as much more as a lean host leaves.
-lean = sys.argv[2] == '12608+'
-amount = int(sys.argv[2].rstrip('+') if lean else sys.argv[2])
+# The share of Linux may follow, in MiB of MemTotal: "12608+2048".
+split = sys.argv[2].partition('+')
+lean = bool(split[1])
+amount = int(split[0])
+linux = int(split[2] or 2048)
+if lean and (amount != 12608 or not 1536 <= linux <= 3072 or linux % 64):
+    raise ValueError('unsupported share of Linux')
 if amount not in (0, 8192, 8448, 8704, 8960, 9216, 9472, 9728, 9984, 10240, 12608):
     raise ValueError('unsupported exclusive size')
 tree = '509b5da331751eb8011e78de4034c5aadc310d9b'
@@ -46,7 +51,7 @@ if lean:
     declarations += '''
 void __init fki_fox_early(void);
 phys_addr_t __init fki_fox_cma(const char *name, phys_addr_t size);
-bool __init fki_fox_pool(phys_addr_t *start, phys_addr_t *end);
+bool __init fki_fox_pool(phys_addr_t from, phys_addr_t to, phys_addr_t *start, phys_addr_t *end);
 void * __init fki_fox_vmemmap(unsigned long start, unsigned long end, int node);'''
 edit('include/linux/fki-boot.h', (('#ifdef CONFIG_FKI', '\n\n#endif'), declarations+'\n#endif'))
 edit('arch/arm64/kernel/setup.c', ('#include <linux/of_fdt.h>', '''#include <linux/of_fdt.h>
@@ -96,15 +101,14 @@ if lean:
 \t\tif (start >= end)
 \t\t\tbreak;
 \t\t/* Its protection never changes page by page, so use large blocks. */
-\t\tif (IS_ENABLED(CONFIG_FKI) && fki_fox_pool(&pool, &stop) &&
-\t\t    pool >= start && stop <= end) {
+\t\twhile (IS_ENABLED(CONFIG_FKI) && start < end && fki_fox_pool(start, end, &pool, &stop)) {
 \t\t\tif (pool > start)
 \t\t\t\t__map_memblock(pgdp, start, pool, pgprot_tagged(PAGE_KERNEL), flags);
 \t\t\t__map_memblock(pgdp, pool, stop, pgprot_tagged(PAGE_KERNEL), 0);
 \t\t\tstart = stop;
-\t\t\tif (start >= end)
-\t\t\t\tcontinue;
 \t\t}
+\t\tif (start >= end)
+\t\t\tcontinue;
 '''),
          # __ref: only called while SYSTEM_BOOTING. The second definition is ours.
          ('''#else	/* !ARM64_SWAPPER_USES_SECTION_MAPS */
@@ -149,7 +153,7 @@ edit('drivers/fki/fki_main.c',
      (('\tif (carve_mb && !carve_used', '\t/*\n\t * Large blocks (a hosted kernel'),
       '\tif (exclusive_mb)\n\t\treturn -EBUSY;\n'),
      (('\tif ((unsigned long)r->handle == 4) {', '\tif ((unsigned long)r->handle & 1) {'),
-      '''	if (r->handle == &fox_claimed) {
+      '''	if (fox_owns(r)) {
 		fki_fox_release(r);
 		return;
 	}
@@ -176,6 +180,6 @@ bool __init fki_fox_vfs(void)
 '''
     if lean:
         code = code.replace('return exclusive_mb == FOX_TARGET_MIB;', 'return exclusive_mb >= FOX_TARGET_MIB;')
-        code += (here/'fki_lean.h.in').read_text()
+        code += (here/'fki_lean.h.in').read_text().replace('@LINUX@', str(linux))
     f.write(code)
 print('FKI_FOX_PROJECT target_mib='+sys.argv[2])
